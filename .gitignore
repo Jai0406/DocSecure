@@ -1,0 +1,29 @@
+# 1. Virtual Environment (NEVER push venv, it's OS specific and huge)
+myvenv/
+venv/
+env/
+
+# 2. Python Cache (Auto-generated system files)
+__pycache__/
+*.pyc
+*.pyo
+
+# 3. Vector Databases & SQLite (Local data storage)
+chroma_db/
+document_store.db
+*.sqlite3
+*.db
+
+# 4. FAISS & Local AI Cache Files (Heavy files generated on the fly)
+faiss_cache.index
+cache_texts.pkl
+*.pkl
+*.index
+
+# 5. Environment Variables & Secrets (For safety)
+.env
+.env.local
+
+# 6. Uploads/Temporary Files (Agar koi folder banaya hai docs upload ke liye)
+uploads/
+temp/
