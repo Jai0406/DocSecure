@@ -61,40 +61,28 @@ OmniDoc-AI is highly modular. You can easily swap out components in `main.py` to
 
 ### Quick start
 #### 1. Clone the repository
-
-Bash
-git clone [https://github.com/Jai0406/OmniDoc-AI.git](https://github.com/Jai0406/OmniDoc-AI.git)
+git clone https://github.com/Jai0406/OmniDoc-AI.git
 cd OmniDoc-AI
 
 #### 2. Create a virtual env.
 
-#### Windows
-
-DOS
+Windows
 python -m venv myvenv
 myvenv\Scripts\activate
 
-#### Mac/Linux
-
-Bash
+Mac/Linux
 python3 -m venv myvenv
 source myvenv/bin/activate
 
-
 #### 3. Install dependencies
-
-Bash
 pip install -r requirements.txt
 
-
 #### 4. Launch the OmniDoc Engine
-
-Bash
 uvicorn main:app --host 0.0.0.0 --port 8000 --reload
 
 
-### 📂 Project Structure
 
+#### 📂 Project Structure
 
 main.py: The robust FastAPI backend application that handles document ingestion, semantic routing, the RAG generation logic, and serves the API endpoints (/upload, /query, /documents).
 
