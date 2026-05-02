@@ -1,99 +1,199 @@
 # OmniDoc-AI 🧠⚡
+### An Enterprise-Ready, Fully Local Document Intelligence & RAG Engine
 
-An enterprise-ready, fully local Document Intelligence and Retrieval-Augmented Generation (RAG) engine. OmniDoc-AI is designed to be lean, privacy-first, and highly optimized for local hardware inference without relying on external cloud APIs.
+OmniDoc-AI is a privacy-first, hardware-optimized Retrieval-Augmented Generation (RAG) engine. It ingests PDFs, intelligently chunks the text using a **Parent-Child retrieval strategy**, and delivers high-accuracy answers using **fully local LLMs** — no cloud APIs, no data leaks.
 
-## 🚀 System Overview
+---
 
-OmniDoc-AI ingests PDFs, smartly chunks the text using a Parent-Child retrieval strategy, and provides high-accuracy answers using local LLMs. It is engineered with strict memory controls to prevent hardware choking.
+## 🚀 Key Features
 
-**Key Architecture Features:**
-* **Fully Local Stack:** Powered by local embeddings (`BAAI/bge-small-en-v1.5`) and local LLMs (`Phi-3.5` via Ollama).
-* **Ultra-Fast Semantic Caching:** Utilizes FAISS to cache previous answers. If a new query is >85% semantically similar to a previous one, it bypasses the LLM compute entirely, responding in milliseconds.
-* **Hardware Optimized:** Features RAM-safe streaming for large PDFs (capped at ~10MB RAM usage regardless of file size). Disk writes for FAISS are grouped to lifespan events to prevent SSD wear.
-* **Smart Context Squeeze:** Uses FlashRank to rerank the top retrieved chunks, then extracts a +/- 300 character "window" from the original parent page. This gives the LLM precise context without bloating the context window.
+- **Fully Local Stack** — Powered by local embeddings (`BAAI/bge-small-en-v1.5`) and local LLMs (Phi-3.5 via Ollama). Your data never leaves your machine.
+- **Ultra-Fast Semantic Cache** — FAISS caches previous answers. Queries with >85% semantic similarity bypass the LLM entirely and respond in **milliseconds**.
+- **RAM-Safe Streaming** — Large PDFs are streamed to disk in chunks, capping RAM usage at ~10MB regardless of file size.
+- **Smart Context Squeeze** — FlashRank reranks retrieved chunks, then extracts a precise ±300 character window from the parent page — giving the LLM focused context without bloating the context window.
+- **SSD-Friendly Design** — FAISS disk writes are grouped to app lifespan events (startup/shutdown) to prevent unnecessary SSD wear from per-query writes.
 
-## ⚙️ The OmniDoc-AI Flow
+---
 
-1. **Ingestion (`/upload`):** 
-   * A PDF is uploaded and saved temporarily via RAM-safe streaming.
-   * LangChain extracts and splits the text into 400-character child chunks.
-   * Full page text is stored in SQLite (Parent), while chunks are vectorized into ChromaDB (Child).
-2. **Querying (`/query`):**
-   * **Layer 1 (Fast Path):** The question is embedded and checked against the FAISS cache. Matches are returned instantly.
-   * **Layer 2 (Deep Retrieval):** ChromaDB fetches the top 15 relevant chunks.
-   * **Layer 3 (Reranking):** FlashRank strictly filters the chunks down to the top 3.
-   * **Layer 4 (Context Assembly):** The system pulls the expanded parent text window from SQLite.
-   * **Layer 5 (Generation):** Phi-3.5 generates a precise answer based solely on the assembled context, and the new result is cached.
+## ⚙️ How It Works
+
+### Ingestion (`POST /upload`)
+1. PDF is uploaded and temporarily saved via RAM-safe streaming.
+2. LangChain extracts text and splits it into 400-character **child chunks**.
+3. Full page text is stored in **SQLite** (Parent Store).
+4. Child chunks are vectorized and stored in **ChromaDB** (Vector Store).
+
+### Querying (`POST /query`)
+```
+Question
+   │
+   ▼
+[Layer 1] FAISS Semantic Cache ──── HIT ──▶ Return cached answer instantly ⚡
+   │
+  MISS
+   │
+   ▼
+[Layer 2] ChromaDB → Top 15 relevant chunks (Broad Net)
+   │
+   ▼
+[Layer 3] FlashRank → Filters down to Top 3 (Strict Teacher)
+   │
+   ▼
+[Layer 4] SQLite → Fetches expanded parent page window (Smart Context Squeeze)
+   │
+   ▼
+[Layer 5] Phi-3.5 → Generates answer → Cached in FAISS for next time
+```
+
+---
 
 ## 🛠️ Tech Stack
-* **Core Framework:** FastAPI
-* **Databases:** SQLite (Parent Text), ChromaDB (Vector Store), FAISS (Semantic Cache)
-* **Embeddings:** FastEmbed (`BAAI/bge-small-en-v1.5`)
-* **LLM Engine:** ChatOllama (`Phi-3.5`)
-* **Reranker:** FlashRank
 
-## 🎛️ Architecture Customization
+| Component | Technology |
+|---|---|
+| API Framework | FastAPI + Uvicorn |
+| Parent Text Store | SQLite |
+| Vector Store | ChromaDB |
+| Semantic Cache | FAISS (CPU) |
+| Embeddings | FastEmbed (`BAAI/bge-small-en-v1.5`) |
+| LLM Engine | ChatOllama (Phi-3.5) |
+| Reranker | FlashRank |
 
-OmniDoc-AI is highly modular. You can easily swap out components in `main.py` to match your hardware capabilities.
-
-**1. LLM Engine (via Ollama)**
-* **Low-End Hardware (Default):** `phi3.5` or `qwen2.5:0.5b` (Fast inference, low RAM).
-* **Mid-Range Hardware:** `llama3.2:3b` or `gemma2:2b` (Balanced speed and reasoning).
-* **High-End Hardware:** `llama3.1:8b` or `mistral` (Best for complex, enterprise-level reasoning).
-
-**2. Embeddings**
-* **Default:** `BAAI/bge-small-en-v1.5` (via FastEmbed). Highly optimized for fast, multi-threaded CPU execution.
-* **Alternative:** `nomic-embed-text` (via OllamaEmbeddings). Great if you want to keep your entire pipeline unified under Ollama.
-
-**3. Reranker**
-* **Default:** `FlashRank` (Tiny model). Ultra-lightweight and CPU-optimized.
-* **Alternative:** You can initialize FlashRank with heavier models (e.g., `ms-marco-MiniLM-L-6-v2`) for better precision, or swap to `CrossEncoder` from `sentence-transformers` if you have a dedicated GPU.
+---
 
 ## 💻 Installation & Setup
 
 ### Prerequisites
-1. Python 3.9+ installed.
-2. [Ollama](https://ollama.com/) installed and running locally.
-3. Pull the required model:
-   ```bash
-   ollama run phi3.5
+- Python 3.9+ installed
+- [Ollama](https://ollama.com) installed and running locally
+- Pull the required model:
 
+```bash
+ollama run phi3.5
+```
 
-### Quick start
-#### 1. Clone the repository
+### Quick Start
+
+**1. Clone the repository**
+
+```bash
 git clone https://github.com/Jai0406/OmniDoc-AI.git
 cd OmniDoc-AI
+```
 
-#### 2. Create a virtual env.
+**2. Create a virtual environment**
 
-Windows
+Windows:
+```cmd
 python -m venv myvenv
 myvenv\Scripts\activate
+```
 
-Mac/Linux
+Mac/Linux:
+```bash
 python3 -m venv myvenv
 source myvenv/bin/activate
+```
 
-#### 3. Install dependencies
+**3. Install dependencies**
+
+```bash
 pip install -r requirements.txt
+```
 
-#### 4. Launch the OmniDoc Engine
+**4. Launch the OmniDoc Engine**
+
+```bash
 uvicorn main:app --host 0.0.0.0 --port 8000 --reload
+```
 
+**5. Open the interactive API docs**
 
+```
+http://localhost:8000/docs
+```
 
-#### 📂 Project Structure
+---
 
-main.py: The robust FastAPI backend application that handles document ingestion, semantic routing, the RAG generation logic, and serves the API endpoints (/upload, /query, /documents).
+## 📂 Project Structure
 
-requirements.txt: Manifest of all Python libraries required to run the project.
+```
+OmniDoc-AI/
+│
+├── main.py               # Core FastAPI app — ingestion, RAG pipeline, all endpoints
+├── requirements.txt      # Python dependencies
+│
+├── document_store.db     # (Auto-generated) SQLite — document registry & parent pages
+├── chroma_db/            # (Auto-generated) ChromaDB vector store — child chunks
+├── faiss_cache.index     # (Auto-generated) FAISS semantic cache index
+└── cache_texts.pkl       # (Auto-generated) Cached answers linked to FAISS index
+```
 
-document_store.db: (Auto-generated) SQLite database managing document metadata and full parent page texts for smart context assembly.
+---
 
-chroma_db/: (Auto-generated) Directory containing the Chroma vector database storing the child chunks for semantic search.
+## 🎛️ Customization
 
-faiss_cache.index: (Auto-generated) FAISS index file for ultra-fast semantic caching of previous questions to save LLM compute time.
+OmniDoc-AI is fully modular. Swap components in `main.py` to match your hardware.
 
-cache_texts.pkl: (Auto-generated) Pickle file storing the text answers linked to the FAISS cache layer.
+### LLM Engine (via Ollama)
 
-Developed by @Jai0406
+| Hardware Tier | Recommended Model |
+|---|---|
+| Low-End (Default) | `phi3.5` or `qwen2.5:0.5b` |
+| Mid-Range | `llama3.2:3b` or `gemma2:2b` |
+| High-End | `llama3.1:8b` or `mistral` |
+
+### Embeddings
+
+| Option | Model | Notes |
+|---|---|---|
+| Default | `BAAI/bge-small-en-v1.5` (FastEmbed) | Optimized for fast CPU execution |
+| Alternative | `nomic-embed-text` (OllamaEmbeddings) | Keeps entire pipeline under Ollama |
+
+### Reranker
+
+| Option | Notes |
+|---|---|
+| Default | `FlashRank` — ultra-lightweight, CPU-optimized |
+| Alternative | `ms-marco-MiniLM-L-6-v2` via FlashRank for better precision |
+| GPU Option | `CrossEncoder` from `sentence-transformers` |
+
+---
+
+## 📡 API Endpoints
+
+| Method | Endpoint | Description |
+|---|---|---|
+| `GET` | `/` | Health check — returns engine status and cache count |
+| `POST` | `/upload` | Upload and index a PDF document |
+| `POST` | `/query` | Ask a question (optionally filter by `doc_id`) |
+| `GET` | `/documents` | List all uploaded documents |
+| `DELETE` | `/documents/{doc_id}` | Permanently delete a document and all its vectors |
+
+---
+
+## 📝 Query with Document Filter
+
+You can target a specific PDF by passing its `doc_id` in the request body:
+
+```json
+{
+  "question": "What is a Data Dictionary?",
+  "doc_id": "your-document-id-here"
+}
+```
+
+Leave `doc_id` empty to search across all uploaded documents.
+
+---
+
+## ⚡ Performance Notes
+
+- First query on a new question: ~1.5–3 min (local CPU inference)
+- Repeated / similar questions: **<1 second** (FAISS cache hit)
+- RAM usage: ~75–80% on 16GB systems during inference
+- Tested on: Intel i5, 16GB RAM, Windows 11
+
+---
+
+*Developed by [@Jai0406](https://github.com/Jai0406)*
