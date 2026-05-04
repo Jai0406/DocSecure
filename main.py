@@ -15,6 +15,10 @@ from pydantic import BaseModel
 from langchain_community.document_loaders import PyPDFLoader
 from langchain_text_splitters import RecursiveCharacterTextSplitter
 
+# LangChain & Document Processing
+from langchain_community.document_loaders import PyPDFLoader, Docx2txtLoader
+from langchain_text_splitters import RecursiveCharacterTextSplitter
+
 # AI Models & Vector Databases
 from langchain_community.embeddings.fastembed import FastEmbedEmbeddings
 from langchain_core.prompts import ChatPromptTemplate
@@ -137,27 +141,32 @@ async def health_check():
 # SECTION 3: ENDPOINT 1 - /upload (The Ingestion Engine)
 # ─────────────────────────────────────────────
 
-@app.post("/upload", summary="Upload & Index PDF Document", tags=["Ingestion"])
+@app.post("/upload", summary="Upload & Index Document", tags=["Ingestion"])
 async def upload_document(file: UploadFile = File(...)):
 
-    # 1. Validation
-    if not file.filename.lower().endswith(".pdf"):
-        raise HTTPException(status_code=400, detail="Only PDF files are allowed.")
+    # 1. Validation (Support PDF & DOCX)
+    ext = os.path.splitext(file.filename)[1].lower()
+    if ext not in [".pdf", ".docx"]:
+        raise HTTPException(status_code=400, detail="Only PDF and DOCX files are allowed.")
 
     doc_id = str(uuid.uuid4())
 
-    # 2. RAM-Safe File Saving (STREAMING — sirf 10MB RAM use hogi chahe 1GB PDF ho)
-    with tempfile.NamedTemporaryFile(delete=False, suffix=".pdf") as tmp:
+    # 2. RAM-Safe File Saving
+    with tempfile.NamedTemporaryFile(delete=False, suffix=ext) as tmp:
         shutil.copyfileobj(file.file, tmp)
         tmp_path = tmp.name
 
     try:
-        # 3. Load PDF
-        pages = PyPDFLoader(tmp_path).load()
+        # 3. Dynamic Loader Selection
+        if ext == ".pdf":
+            pages = PyPDFLoader(tmp_path).load()
+        else:
+            pages = Docx2txtLoader(tmp_path).load()
+            
         if not pages:
-            raise HTTPException(status_code=422, detail="PDF has no readable text.")
+            raise HTTPException(status_code=422, detail="Document has no readable text.")
 
-        # 4. Text Splitter — 400 chars bge-small ke 384-vector space ke liye tuned hai
+        # 4. Text Splitter
         child_splitter = RecursiveCharacterTextSplitter(chunk_size=400, chunk_overlap=50)
 
         # 5. Batch containers
@@ -182,7 +191,7 @@ async def upload_document(file: UploadFile = File(...)):
                 }
                 child_chunks_to_insert.append(child)
 
-        # 7. BULK INSERTIONS (loop se 10x fast)
+        # 7. BULK INSERTIONS
         db_execute(
             "INSERT INTO documents_registry (doc_id, filename, total_pages) VALUES (?, ?, ?)",
             (doc_id, file.filename, len(pages))
