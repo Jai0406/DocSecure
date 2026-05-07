@@ -1,0 +1,279 @@
+import streamlit as st
+import requests
+import time
+import uuid
+
+API_URL = "http://localhost:8000"
+
+st.set_page_config(
+    page_title="OmniDoc-AI", page_icon="logo.png",layout="wide", initial_sidebar_state="expanded")
+
+if "uploader_key" not in st.session_state:
+    st.session_state.uploader_key = str(uuid.uuid4())
+
+st.markdown("""
+    <style>
+    /* 1. HIDE THE STREAMLIT TOP HEADER (WHITE PATCH FIX) */
+    header[data-testid="stHeader"] {
+        background-color: transparent !important;
+        background-image: none !important;
+        border: none !important;
+        box-shadow: none !important;
+        z-index: 0 !important;
+    }
+    
+    /* Pull the content up slightly so it doesn't look empty at the top */
+    .block-container {
+        padding-top: 2rem !important;
+    }
+
+    /* 2. Force Seamless Off-White Background everywhere */
+    .stApp, [data-testid="stAppViewContainer"], [data-testid="stSidebar"] {
+        background-color: #F8FAFC !important;
+    }
+    
+    /* 3. Add Premium Dark Border for Sidebar Separation */
+    [data-testid="stSidebar"] {
+        border-right: 1px solid #1E293B !important; /* Dark slate/black line */
+    }
+    
+    /* 4. Force Text Colors to Dark Premium Gray */
+    h1, h2, h3, h4, p, span, label, div {
+        color: #1E293B !important;
+    }
+    
+    /* 5. Sleek Buttons */
+    .stButton>button {
+        background-color: #FFFFFF !important;
+        border: 1px solid #CBD5E1 !important;
+        color: #0F172A !important;
+        border-radius: 8px !important;
+        transition: all 0.2s;
+        font-weight: 500;
+    }
+    .stButton>button:hover {
+        border-color: #3B82F6 !important;
+        color: #3B82F6 !important;
+        box-shadow: 0 4px 6px rgba(0,0,0,0.05) !important;
+    }
+    
+    /* 6. File Uploader styling */
+    [data-testid="stFileUploadDropzone"] {
+        background-color: #FFFFFF !important;
+        border: 2px dashed #CBD5E1 !important;
+        border-radius: 12px !important;
+        padding: 1rem !important;
+    }
+    
+    /* 7. Registry list items background */
+    .registry-box {
+        background-color: #FFFFFF;
+        border: 1px solid #E2E8F0;
+        border-radius: 8px;
+        padding: 12px;
+        margin-bottom: 8px;
+        box-shadow: 0 1px 3px rgba(0,0,0,0.02);
+    }
+    
+    hr {
+        margin: 1rem 0 !important;
+        border-color: #E2E8F0 !important;
+    }
+    </style>
+""", unsafe_allow_html=True)
+
+# ==========================================
+# SIDEBAR NAVIGATION & TELEMETRY
+# ==========================================
+st.sidebar.title("⌘ OmniDoc-AI")
+st.sidebar.caption("Intelligent Document Retrieval Engine")
+st.sidebar.markdown("<br>", unsafe_allow_html=True)
+
+# Sleek Modern Symbols
+nav_choice = st.sidebar.radio("", ["✦ Query Engine", "⎈ Control Panel", "⌬ Architecture"])
+
+st.sidebar.markdown("<br><br>", unsafe_allow_html=True)
+st.sidebar.markdown("### System Telemetry")
+
+try:
+    health_res = requests.get(f"{API_URL}/health")
+    if health_res.status_code == 200:
+        engines_data = health_res.json().get("engines", {})
+        for component, status in engines_data.items():
+            if "ok" in str(status).lower():
+                st.sidebar.markdown(f"<small style='color:#10B981;'>●</small> <small><b>{component}</b> : {status}</small>", unsafe_allow_html=True)
+            else:
+                st.sidebar.markdown(f"<small style='color:#3B82F6;'>●</small> <small><b>{component}</b> : {status}</small>", unsafe_allow_html=True)
+    else:
+        st.sidebar.error("Telemetry offline.")
+except Exception:
+    st.sidebar.error("Backend offline.")
+
+
+# QUERY ENGINE
+
+if nav_choice == "✦ Query Engine":
+    st.title("✦ Query Engine")
+    
+    doc_options = {"Global Search (All Documents)": ""}
+    try:
+        docs_res = requests.get(f"{API_URL}/documents")
+        if docs_res.status_code == 200:
+            for d in docs_res.json().get("documents", []):
+                doc_options[d["filename"]] = d["document_id"]
+    except Exception:
+        pass
+    st.info("💡 **Performance Tip:** Designating a specific target document streamlines the vector search pipeline, significantly reducing query latency and enhancing resolution accuracy.")
+    selected_filename = st.selectbox("Target Node (Optional)", list(doc_options.keys()))
+    query_text = st.text_area("Initialize Query:", placeholder="Enter your prompt...", height=120)
+
+    if st.button("Execute Query"):
+        if not query_text.strip():
+            st.warning("Query cannot be empty.")
+        else:
+            payload = {"question": query_text, "doc_id": doc_options[selected_filename]}
+            with st.spinner("Extracting context & reranking..."):
+                try:
+                    res = requests.post(f"{API_URL}/query", json=payload)
+                    if res.status_code == 200:
+                        data = res.json()
+                        st.markdown("### Response")
+                        st.info(data.get("answer", ""))
+                        
+                        sources = data.get("sources", [])
+                        if sources:
+                            st.markdown("**Sourced From:**")
+                            for s in sources:
+                                st.caption(f"↳ **{s['filename']}** (Pages: {s['page']})")
+                    else:
+                        st.error(f"Engine Error: {res.text}")
+                except Exception as e:
+                    st.error(f"Connection lost: {e}")
+
+
+# CONTROL PANEL
+
+elif nav_choice == "⎈ Control Panel":
+    st.title("⎈ Control Panel")
+    
+    st.subheader("Data Ingestion") #DATA INGESTION
+    st.caption("Upload and vectorize PDF or DOCX payloads (Max 200MB).")
+    st.info("⚠️ **Integrity Protocol:** To maintain high-fidelity retrieval and prevent redundant vector indexing, please avoid ingesting identical content across different file formats (e.g., uploading both PDF and DOCX versions of the same file).")
+    uploaded_file = st.file_uploader(
+        "Upload Payload", 
+        type=["pdf", "docx"], 
+        label_visibility="collapsed",
+        key=st.session_state.uploader_key
+    )
+    
+    if st.button("Process & Index Payload"):
+        if uploaded_file is not None:
+            with st.spinner("Vectorizing..."):
+                try:
+                    files = {"file": (uploaded_file.name, uploaded_file.getvalue(), uploaded_file.type)}
+                    res = requests.post(f"{API_URL}/upload", files=files)
+                    if res.status_code == 200:
+                        st.success("Indexed successfully!")
+                        time.sleep(1)
+                        st.session_state.uploader_key = str(uuid.uuid4())
+                        st.rerun()
+                    else:
+                        try:
+                            err_msg = res.json().get("detail", res.text)
+                        except Exception:
+                            err_msg = res.text
+                        st.error(f"Ingestion rejected: {err_msg}")
+                except Exception as e:
+                    st.error(f"Connection failed: {e}")
+        else:
+            st.warning("Provide a payload first.")
+
+    st.markdown("<hr>", unsafe_allow_html=True)
+
+    st.subheader("Memory Management") #MEMORY MANAGEMENT
+    st.caption("Purge the FAISS Semantic Cache to force fresh LLM inferences for repeated queries.")
+    if st.button("Purge Semantic Cache"):
+        try:
+            res = requests.delete(f"{API_URL}/cache")
+            if res.status_code == 200:
+                st.success("Cache purged.")
+                time.sleep(1)
+                st.rerun()
+            else:
+                st.error(f"Purge failed: {res.text}")
+        except Exception as e:
+            st.error(f"Backend offline: {e}")
+
+    st.markdown("<hr>", unsafe_allow_html=True)
+
+    # --- VECTOR DB REGISTRY ---
+    st.subheader("Vector DB Registry")
+    st.caption("Manage isolated vector chunks across your local database.")
+    
+    try:
+        docs_res = requests.get(f"{API_URL}/documents")
+        if docs_res.status_code == 200:
+            docs = docs_res.json().get("documents", [])
+            if not docs:
+                st.info("Registry is empty.")
+            else:
+                for d in docs:
+                    st.markdown("<div class='registry-box'>", unsafe_allow_html=True)
+                    c1, c2, c3 = st.columns([6, 2, 1])
+                    c1.markdown(f"**{d['filename']}**")
+                    c2.caption(f"{d['total_pages']} pgs | {d['format'].upper()}")
+                    if c3.button("Drop", key=f"del_{d['document_id']}", use_container_width=True):
+                        del_res = requests.delete(f"{API_URL}/documents/{d['document_id']}")
+                        if del_res.status_code == 200:
+                            st.success("Dropped.")
+                            time.sleep(1)
+                            st.rerun()
+                    st.markdown("</div>", unsafe_allow_html=True)
+    except Exception as e:
+        st.error(f"Could not load registry: {e}")
+
+
+# VIEW 3: ARCHITECTURE
+
+elif nav_choice == "⌬ Architecture":
+    st.title("⌬ System Architecture")
+    st.markdown("### OmniDoc-AI Core Pipeline")
+    st.caption("A highly optimized, fully local Retrieval-Augmented Generation (RAG) engine designed for zero-latency caching, data privacy, and strict contextual grounding.")
+    
+    st.markdown("---")
+
+    st.markdown("#### Smart Ingestion & Chunking")
+    st.markdown("""
+    * **Parent-Child Document Mapping:** Documents aren't just blindly chopped up. Text is dynamically split using `RecursiveCharacterTextSplitter`. 
+    * Smaller 'child' chunks are vectorized for hyper-accurate search hits, while full 'parent' pages are stored in SQLite. This ensures the LLM always gets complete sentences, practically eliminating hallucination from cut-off context.
+    """)
+
+    st.markdown("#### Isolated Vector Storage")
+    st.markdown("""
+    * **Engine:** `ChromaDB`
+    * **Format Isolation:** PDF and DOCX embeddings are stored in completely separate vector collections (`pdf_docs` & `docx_docs`). This prevents cross-format data collision and keeps the retrieval space clean.
+    """)
+
+    st.markdown("#### High-Dimensional Embedding")
+    st.markdown("""
+    * **Model:** `BAAI/bge-small-en-v1.5` (via FastEmbed)
+    * Generates 384-dimensional semantic vectors entirely locally. Bypasses third-party cloud API latency and keeps all proprietary document data on-device.
+    """)
+
+    st.markdown("#### The Memory Matrix (Semantic Cache)")
+    st.markdown("""
+    * **Layer:** `FAISS L2 Index`
+    * Acts as the absolute first line of defense. Incoming queries are vectorized and checked against a localized FAISS index. If a semantically identical question was asked recently (L2 Distance < 0.15), the system bypasses the LLM entirely and returns the cached answer in milliseconds.
+    """)
+
+    st.markdown("#### Precision Reranking")
+    st.markdown("""
+    * **Engine:** `FlashRank`
+    * Standard vector searches often return loosely related garbage. FlashRank intercepts the raw chunks from ChromaDB and cross-evaluates them against the user's specific query, strictly ordering them by logical relevance before they enter the prompt window.
+    """)
+
+    st.markdown("#### Local Generative Inference")
+    st.markdown("""
+    * **Model:** `phi3.5:latest` (via Ollama)
+    * The final, reranked context is injected into a strict, instruction-tuned prompt. The local LLM synthesizes the final answer securely, with zero external API dependencies.
+    """)

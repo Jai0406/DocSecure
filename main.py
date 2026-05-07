@@ -4,6 +4,7 @@ import uuid
 import tempfile
 import pickle
 import hashlib
+import threading
 import numpy as np
 import faiss
 import re
@@ -11,7 +12,6 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI, UploadFile, File, HTTPException, Path
 from typing import Optional
 from pydantic import BaseModel
-
 from langchain_community.document_loaders import PyPDFLoader
 from langchain_text_splitters import RecursiveCharacterTextSplitter
 from langchain_core.documents import Document
@@ -23,13 +23,13 @@ from flashrank import Ranker, RerankRequest
 import docx as python_docx
 import shutil
 
-# ─────────────────────────────────────────────
-# SECTION 1: DATABASE SETUP
-# ─────────────────────────────────────────────
 
-DB_FILE = "document_store.db"
-conn    = sqlite3.connect(DB_FILE, check_same_thread=False)
-_cur    = conn.cursor()
+# SECTION 1: DATABASE SETUP
+
+DB_FILE  = "document_store.db"
+db_lock  = threading.Lock()
+conn     = sqlite3.connect(DB_FILE, check_same_thread=False)
+_cur     = conn.cursor()
 
 _cur.execute("""
     CREATE TABLE IF NOT EXISTS documents_registry (
@@ -93,8 +93,8 @@ if _stale:
             "SELECT text_content FROM parent_pages WHERE id LIKE ?", (f"{did}_%",)
         ).fetchall()
         if rows:
-            txt   = " ".join(r[0] for r in rows if r[0])
-            wset  = ",".join(sorted(set(re.findall(r'[a-z]{3,}', txt.lower()))))
+            txt  = " ".join(r[0] for r in rows if r[0])
+            wset = ",".join(sorted(set(re.findall(r'[a-z]{3,}', txt.lower()))))
             _cur.execute(
                 "UPDATE documents_registry SET word_set=? WHERE doc_id=?", (wset, did)
             )
@@ -103,23 +103,35 @@ if _stale:
 
 _cur.close()
 
-# ── DB helpers ───────────────────────────────
+
+# DB helpers (all writes protected by db_lock)
+
 def db_fetchone(sql, params=()):
-    c = conn.cursor(); c.execute(sql, params); return c.fetchone()
+    with db_lock:
+        c = conn.cursor()
+        c.execute(sql, params)
+        return c.fetchone()
 
 def db_fetchall(sql, params=()):
-    c = conn.cursor(); c.execute(sql, params); return c.fetchall()
+    with db_lock:
+        c = conn.cursor()
+        c.execute(sql, params)
+        return c.fetchall()
 
 def db_execute(sql, params=()):
-    c = conn.cursor(); c.execute(sql, params); conn.commit()
+    with db_lock:
+        c = conn.cursor()
+        c.execute(sql, params)
+        conn.commit()
 
 def db_executemany(sql, records):
-    c = conn.cursor(); c.executemany(sql, records); conn.commit()
+    with db_lock:
+        c = conn.cursor()
+        c.executemany(sql, records)
+        conn.commit()
 
 
-# ─────────────────────────────────────────────
 # SECTION 2: AI ENGINES
-# ─────────────────────────────────────────────
 
 print("Loading FastEmbed (BAAI/bge-small-en-v1.5)...")
 embedder = FastEmbedEmbeddings(model_name="BAAI/bge-small-en-v1.5", threads=2)
@@ -130,9 +142,6 @@ ranker = Ranker()
 print("Connecting to Phi-3.5 via Ollama...")
 llm = ChatOllama(model="phi3.5:latest", temperature=0.2, num_ctx=2048, num_thread=3)
 
-# Two isolated Chroma collections — one per format.
-# This eliminates cross-format page-count mismatches that caused
-# same-content files (pdf vs docx) to be incorrectly treated as updates.
 CHROMA_DIR  = "chroma_db"
 chroma_pdf  = Chroma(persist_directory=CHROMA_DIR, collection_name="pdf_docs",  embedding_function=embedder)
 chroma_docx = Chroma(persist_directory=CHROMA_DIR, collection_name="docx_docs", embedding_function=embedder)
@@ -140,10 +149,11 @@ chroma_docx = Chroma(persist_directory=CHROMA_DIR, collection_name="docx_docs", 
 def get_chroma(fmt: str) -> Chroma:
     return chroma_pdf if fmt == "pdf" else chroma_docx
 
-# FAISS semantic cache — avoids redundant LLM calls for similar questions
+
 FAISS_DIM        = 384
 FAISS_INDEX_FILE = "faiss_cache.index"
 FAISS_TEXTS_FILE = "cache_texts.pkl"
+cache_lock       = threading.Lock()
 
 if os.path.exists(FAISS_INDEX_FILE) and os.path.exists(FAISS_TEXTS_FILE):
     print("Loading FAISS semantic cache...")
@@ -156,9 +166,7 @@ else:
     cache_texts = {}
 
 
-# ─────────────────────────────────────────────
 # SECTION 3: UTILITIES
-# ─────────────────────────────────────────────
 
 def compute_file_hash(path: str) -> str:
     h = hashlib.sha256()
@@ -187,37 +195,73 @@ def load_docx_pages(path: str) -> list:
             row_text = " | ".join(c.text.strip() for c in row.cells if c.text.strip())
             if row_text:
                 paragraphs.append(row_text)
+
+    if not paragraphs:
+        return []
+
     pages = []
-    for i in range(0, max(len(paragraphs), 1), 50):
+    for i in range(0, len(paragraphs), 50):
         chunk = "\n".join(paragraphs[i:i + 50])
         if chunk.strip():
             pages.append(Document(page_content=chunk))
-    return pages or [Document(page_content="\n".join(paragraphs))]
+    return pages
+
+
+def _normalize_rerank_result(result) -> dict:
+    """
+    FlashRank rerank() output shape varies across versions.
+    Normalise to a plain dict with keys: text, score, meta.
+    """
+    if isinstance(result, dict):
+        return result
+    return {
+        "text":  getattr(result, "text",  ""),
+        "score": getattr(result, "score", 0.0),
+        "meta":  getattr(result, "meta",  getattr(result, "metadata", {})),
+    }
+
 
 def _delete_document(doc_id: str, fmt: str):
+    """Delete doc from SQLite and ChromaDB. Clears semantic cache to prevent stale answers."""
     db_execute("DELETE FROM documents_registry WHERE doc_id=?", (doc_id,))
     db_execute("DELETE FROM parent_pages WHERE id LIKE ?", (f"{doc_id}_%",))
-    get_chroma(fmt).delete(where={"doc_id": doc_id})
+
+    # FIX: Chroma.delete() takes ids=, not where=
+    chroma = get_chroma(fmt)
+    try:
+        existing_ids = chroma.get(where={"doc_id": doc_id})["ids"]
+        if existing_ids:
+            chroma.delete(ids=existing_ids)
+    except Exception as e:
+        print(f"Warning: ChromaDB delete for doc_id={doc_id} encountered: {e}")
+
+    # FIX: invalidate semantic cache so stale answers are not served
+    _clear_cache_internal()
 
 
+def _clear_cache_internal():
+    global faiss_index, cache_texts
+    with cache_lock:
+        faiss_index = faiss.IndexFlatL2(FAISS_DIM)
+        cache_texts = {}
 
-# ─────────────────────────────────────────────
+
 # SECTION 4: APP
-# ─────────────────────────────────────────────
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     yield
-    faiss.write_index(faiss_index, FAISS_INDEX_FILE)
-    with open(FAISS_TEXTS_FILE, "wb") as f:
-        pickle.dump(cache_texts, f)
+    with cache_lock:
+        faiss.write_index(faiss_index, FAISS_INDEX_FILE)
+        with open(FAISS_TEXTS_FILE, "wb") as f:
+            pickle.dump(cache_texts, f)
     conn.commit()
     conn.close()
 
-# Yaha par 'f' lagana zaroori hai triple quotes se pehle
+
 app = FastAPI(
     title="OmniDoc-AI",
-    version="2.0",
+    version="1.0",
     description=f"""
 A local RAG engine for intelligent document querying.
 
@@ -225,50 +269,36 @@ A local RAG engine for intelligent document querying.
 
 **How it works:**
 - Documents are chunked, embedded via `BAAI/bge-small-en-v1.5`, and stored in ChromaDB.
-- Queries hit a FAISS semantic cache first. On a miss, top chunks are retrieved, reranked by FlashRank, and passed to **{llm.model}** with smart context windowing.
+- Queries hit a FAISS semantic cache first. On a miss, top chunks are retrieved, reranked by FlashRank,
+  and passed to **{llm.model}** with smart context windowing.
 - PDF and DOCX live in separate vector collections — no cross-format conflicts.
 
 **Smart ingestion:**
 Uploading a file that already exists (by bytes, content, or rename) is blocked.
-Uploading an updated version of an existing file (same format, similar content) auto-replaces the old one — no manual deletion needed.
+Uploading an updated version of an existing file (same format, similar content) auto-replaces the old one.
 """,
     lifespan=lifespan,
 )
 
-
-# ─────────────────────────────────────────────
 # SECTION 5: HEALTH
-# ─────────────────────────────────────────────
 
 @app.get(
     "/health",
     summary="Engine Status",
-    description="Returns the status of all AI engines and indexed document counts.",
     tags=["System"],
 )
 async def health_check():
-    total = db_fetchone("SELECT COUNT(*) FROM documents_registry")[0]
-    pdfs  = db_fetchone("SELECT COUNT(*) FROM documents_registry WHERE file_format='pdf'")[0]
-    docxs = db_fetchone("SELECT COUNT(*) FROM documents_registry WHERE file_format='docx'")[0]
     return {
         "engines": {
-            "embedder":  "BAAI/bge-small-en-v1.5 (FastEmbed) · ok",
-            "reranker":  "FlashRank · ok",
-            "llm":       "Phi-3.5 (Ollama) · ok",
-            "vector_db": "ChromaDB · pdf_docs + docx_docs · ok",
-            "cache":     f"FAISS L2 · {faiss_index.ntotal} entries · ok",
-        },
-        "documents": {
-            "total": total,
-            "pdf":   pdfs,
-            "docx":  docxs,
-        },
+            "BAAI/bge-small-en-v1.5": "ok",
+            "FlashRank": "ok",
+            "LLM (phi3.5)": "ok",
+            "Database (ChromaDB)": "ok",
+            "Semantic Cache": f"{faiss_index.ntotal} entries"
+        }
     }
 
-
-# ─────────────────────────────────────────────
 # SECTION 6: UPLOAD
-# ─────────────────────────────────────────────
 
 EXACT_THRESHOLD  = 0.97
 UPDATE_THRESHOLD = 0.50
@@ -299,20 +329,21 @@ async def upload_document(
     fmt    = ext.lstrip(".")
     doc_id = str(uuid.uuid4())
 
-    with tempfile.NamedTemporaryFile(delete=False, suffix=ext) as tmp:
-        shutil.copyfileobj(file.file, tmp)
-        tmp_path = tmp.name
-
+    tmp_path = None
     try:
+        with tempfile.NamedTemporaryFile(delete=False, suffix=ext) as tmp:
+            shutil.copyfileobj(file.file, tmp)
+            tmp_path = tmp.name
+
         # 1. Byte-exact check
-        fhash = compute_file_hash(tmp_path)
+        fhash    = compute_file_hash(tmp_path)
         existing = db_fetchone(
             "SELECT doc_id, filename FROM documents_registry WHERE file_hash=?", (fhash,)
         )
         if existing:
-            raise HTTPException(409, f"❌ File already exists as '{existing[1]}' (id: {existing[0]}).")
+            raise HTTPException(409, f"File already exists as '{existing[1]}' (id: {existing[0]}).")
 
-        # 2. Load
+        # 2. Load pages
         pages = PyPDFLoader(tmp_path).load() if fmt == "pdf" else load_docx_pages(tmp_path)
         if not pages:
             raise HTTPException(422, "Document has no readable text.")
@@ -323,10 +354,10 @@ async def upload_document(
 
         dup = db_fetchone(
             "SELECT doc_id, filename FROM documents_registry WHERE text_hash=? AND file_format=?",
-            (text_hash, fmt)
+            (text_hash, fmt),
         )
         if dup:
-            raise HTTPException(409, f"❌ Identical {fmt.upper()} already exists as '{dup[1]}' (id: {dup[0]}).")
+            raise HTTPException(409, f"Identical {fmt.upper()} already exists as '{dup[1]}' (id: {dup[0]}).")
 
         best_id, best_name, best_sim = None, None, 0.0
         for eid, ename, ewset in db_fetchall(
@@ -336,14 +367,17 @@ async def upload_document(
                 continue
             sim = jaccard_similarity(words, set(ewset.split(",")))
             if sim >= EXACT_THRESHOLD:
-                raise HTTPException(409, f"❌ {fmt.upper()} content is {sim*100:.1f}% identical to '{ename}' (id: {eid}). Possibly renamed.")
+                raise HTTPException(
+                    409,
+                    f"{fmt.upper()} content is {sim*100:.1f}% identical to '{ename}' (id: {eid}). Possibly renamed.",
+                )
             if sim > best_sim:
                 best_id, best_name, best_sim = eid, ename, sim
 
         replaced_id   = best_id   if best_sim >= UPDATE_THRESHOLD else None
         replaced_name = best_name if best_sim >= UPDATE_THRESHOLD else None
 
-        # 4. Chunk
+        # 4. Chunk into parent + child records
         splitter       = RecursiveCharacterTextSplitter(chunk_size=400, chunk_overlap=50)
         parent_records = []
         child_chunks   = []
@@ -355,26 +389,34 @@ async def upload_document(
             pid = f"{doc_id}_page_{i}"
             parent_records.append((pid, text))
             for child in splitter.create_documents([text]):
-                child.metadata = {"parent_id": pid, "doc_id": doc_id, "doc_name": file.filename, "file_format": fmt}
+                child.metadata = {
+                    "parent_id":   pid,
+                    "doc_id":      doc_id,
+                    "doc_name":    file.filename,
+                    "file_format": fmt,
+                }
                 child_chunks.append(child)
 
         # 5. Atomic replace + insert
         if replaced_id:
-            _delete_document(replaced_id, fmt)
+            _delete_document(replaced_id, fmt)   # also clears cache
 
         db_execute(
-            "INSERT INTO documents_registry (doc_id,filename,file_format,total_pages,file_hash,text_hash,word_set) VALUES (?,?,?,?,?,?,?)",
+            "INSERT INTO documents_registry "
+            "(doc_id, filename, file_format, total_pages, file_hash, text_hash, word_set) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?)",
             (doc_id, file.filename, fmt, len(pages), fhash, text_hash, ",".join(sorted(words))),
         )
         if parent_records:
-            db_executemany("INSERT INTO parent_pages (id,text_content) VALUES (?,?)", parent_records)
+            db_executemany("INSERT INTO parent_pages (id, text_content) VALUES (?, ?)", parent_records)
         if child_chunks:
             get_chroma(fmt).add_documents(child_chunks)
 
-        if replaced_id:
-            msg = f"✅ Updated {fmt.upper()} detected ({best_sim*100:.1f}% overlap). '{replaced_name}' replaced."
-        else:
-            msg = f"✅ {fmt.upper()} indexed successfully."
+        msg = (
+            f"Updated {fmt.upper()} detected ({best_sim*100:.1f}% overlap). '{replaced_name}' replaced."
+            if replaced_id
+            else f"{fmt.upper()} indexed successfully."
+        )
 
         return {
             "message":              msg,
@@ -390,12 +432,12 @@ async def upload_document(
     except Exception as e:
         raise HTTPException(500, f"Processing error: {e}")
     finally:
-        if os.path.exists(tmp_path):
+        # FIX: safe cleanup — tmp_path may be None if NamedTemporaryFile itself failed
+        if tmp_path and os.path.exists(tmp_path):
             os.remove(tmp_path)
 
-# ─────────────────────────────────────────────
+
 # SECTION 7: QUERY
-# ─────────────────────────────────────────────
 
 rag_prompt = ChatPromptTemplate.from_template("""
 You are an expert technical assistant. Answer using ONLY the context below. Do not hallucinate.
@@ -411,6 +453,7 @@ QUESTION:
 ANSWER:
 """)
 
+
 class QueryRequest(BaseModel):
     question: str
     doc_id:   Optional[str] = None
@@ -420,7 +463,10 @@ class QueryRequest(BaseModel):
             "example": {
                 "question": "",
                 "doc_id":   "",
-            }}}
+            }
+        }
+    }
+
 
 @app.post(
     "/query",
@@ -439,26 +485,36 @@ async def query_documents(req: QueryRequest):
         q_vec = np.array([embedder.embed_query(req.question)], dtype=np.float32)
 
         # Fast path: semantic cache
-        if faiss_index.ntotal > 0:
-            dists, idxs = faiss_index.search(q_vec, k=1)
+        with cache_lock:
+            index_total = faiss_index.ntotal
+
+        if index_total > 0:
+            with cache_lock:
+                dists, idxs = faiss_index.search(q_vec, k=1)
+
             if dists[0][0] < 0.15:
-                cached_result = cache_texts[int(idxs[0][0])]
-                
-                if isinstance(cached_result, dict):
-                    cached_result_copy = cached_result.copy()
-                    if "LLM" in cached_result_copy:
-                        cached_result_copy["LLM"] = f"semantic_cache ({cached_result_copy['LLM']})"
-                    return cached_result_copy
-                else:
+                cache_key = int(idxs[0][0])
+                # FIX: guard against index/dict desync
+                with cache_lock:
+                    cached_result = cache_texts.get(cache_key)
+
+                if cached_result is not None:
+                    if isinstance(cached_result, dict):
+                        result_copy = cached_result.copy()
+                        if "LLM" in result_copy:
+                            result_copy["LLM"] = f"semantic_cache ({result_copy['LLM']})"
+                        return result_copy
                     return {
-                        "answer": cached_result,
-                        "LLM": "semantic_cache",
-                        "sources": []
+                        "answer":  cached_result,
+                        "LLM":     "semantic_cache",
+                        "sources": [],
                     }
 
-        # Retrieval — if doc_id given, fetch its format and search only that collection
+        # Retrieval
         if req.doc_id and req.doc_id.strip():
-            row = db_fetchone("SELECT file_format FROM documents_registry WHERE doc_id=?", (req.doc_id,))
+            row = db_fetchone(
+                "SELECT file_format FROM documents_registry WHERE doc_id=?", (req.doc_id,)
+            )
             if not row:
                 raise HTTPException(404, f"Document '{req.doc_id}' not found.")
             target_fmt = row[0] or "pdf"
@@ -467,85 +523,92 @@ async def query_documents(req: QueryRequest):
             )
         else:
             chunks = (
-                chroma_pdf.similarity_search(req.question,  k=8) +
-                chroma_docx.similarity_search(req.question, k=8)
+                chroma_pdf.similarity_search(req.question,  k=8)
+                + chroma_docx.similarity_search(req.question, k=8)
             )
+
         if not chunks:
             return {"answer": "No relevant content found.", "source": "none"}
 
-        # Rerank and build smart context window
-        reranked = ranker.rerank(RerankRequest(
+        # Rerank
+        raw_reranked = ranker.rerank(RerankRequest(
             query=req.question,
-            passages=[{"id": str(i), "text": c.page_content, "meta": c.metadata} for i, c in enumerate(chunks)]
+            passages=[
+                {"id": str(i), "text": c.page_content, "meta": c.metadata}
+                for i, c in enumerate(chunks)
+            ],
         ))[:3]
 
+        # FIX: normalise FlashRank output regardless of version
+        reranked = [_normalize_rerank_result(r) for r in raw_reranked]
+
+        # Build smart context window
         context = ""
         for chunk in reranked:
-            row = db_fetchone("SELECT text_content FROM parent_pages WHERE id=?", (chunk["meta"]["parent_id"],))
+            meta = chunk.get("meta", {})
+            parent_id = meta.get("parent_id", "")
+            row = db_fetchone("SELECT text_content FROM parent_pages WHERE id=?", (parent_id,))
             if row:
                 parent = row[0]
-                pos    = parent.find(chunk["text"][:80])
+                snippet = chunk.get("text", "")[:80]
+                pos     = parent.find(snippet)
                 if pos != -1:
-                    context += f"\n\n[{chunk['meta']['parent_id']}]\n{parent[max(0,pos-300):pos+len(chunk['text'])+300]}"
+                    context += (
+                        f"\n\n[{parent_id}]\n"
+                        f"{parent[max(0, pos - 300): pos + len(chunk.get('text', '')) + 300]}"
+                    )
                 else:
-                    context += f"\n\n[{chunk['meta']['parent_id']}]\n{chunk['text']}"
+                    context += f"\n\n[{parent_id}]\n{chunk.get('text', '')}"
 
-        answer = await (rag_prompt | llm).ainvoke({"context": context, "question": req.question})
+        answer = await (rag_prompt | llm).ainvoke(
+            {"context": context, "question": req.question}
+        )
 
-        # --- 1. Extract and Group Sources ---
+        # Group sources
         docs_map = {}
-
         for chunk in reranked:
-            meta = chunk["meta"]
-            pid = meta["parent_id"]
-            doc_id = meta.get("doc_id")
-            filename = meta.get("doc_name")
+            meta     = chunk.get("meta", {})
+            pid      = meta.get("parent_id", "")
+            did      = meta.get("doc_id", "")
+            filename = meta.get("doc_name", "")
 
-            # Extract page number
             page_str = pid.split("_page_")[-1]
             page_num = str(int(page_str) + 1) if page_str.isdigit() else "Unknown"
 
-            # Group by doc_id
-            if doc_id not in docs_map:
-                docs_map[doc_id] = {
-                    "filename": filename,
-                    "doc_id": doc_id,
-                    "pages": set()
-                }
-            docs_map[doc_id]["pages"].add(page_num)
+            if did not in docs_map:
+                docs_map[did] = {"filename": filename, "doc_id": did, "pages": set()}
+            docs_map[did]["pages"].add(page_num)
 
-        # Convert to requested format and sort pages (e.g., "1, 2, 3")
         source_details = []
         for d in docs_map.values():
-            sorted_pages = sorted(list(d["pages"]), key=lambda x: int(x) if x.isdigit() else x)
+            sorted_pages = sorted(
+                list(d["pages"]), key=lambda x: int(x) if x.isdigit() else x
+            )
             source_details.append({
                 "filename": d["filename"],
-                "doc_id": d["doc_id"],
-                "page": ", ".join(sorted_pages)
+                "doc_id":   d["doc_id"],
+                "page":     ", ".join(sorted_pages),
             })
 
-        # --- 2. Dynamically Fetch Model Name ---
-        dynamic_model_name = getattr(llm, "model", "unknown_model")
-
-        # --- 3. Build Final Payload ---
         response_data = {
             "answer":  answer.content,
-            "LLM":     dynamic_model_name,
+            "LLM":     getattr(llm, "model", "unknown_model"),
             "sources": source_details,
         }
 
-        faiss_index.add(q_vec)
-        cache_texts[faiss_index.ntotal - 1] = response_data
+        with cache_lock:
+            next_idx = faiss_index.ntotal
+            cache_texts[next_idx] = response_data
+            faiss_index.add(q_vec)
 
         return response_data
-    
+
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(500, f"Query failed: {e}")
 
-
-# ─────────────────────────────────────────────
 # SECTION 8: DOCUMENT MANAGEMENT
-# ─────────────────────────────────────────────
 
 @app.get(
     "/documents",
@@ -556,7 +619,8 @@ async def query_documents(req: QueryRequest):
 async def list_documents():
     try:
         rows = db_fetchall(
-            "SELECT doc_id, filename, file_format, total_pages, upload_time FROM documents_registry ORDER BY upload_time DESC"
+            "SELECT doc_id, filename, file_format, total_pages, upload_time "
+            "FROM documents_registry ORDER BY upload_time DESC"
         )
         docs = []
         for doc_id, filename, fmt, pages, uploaded_at in rows:
@@ -566,12 +630,12 @@ async def list_documents():
             except Exception:
                 chunks = -1
             docs.append({
-                "document_id":  doc_id,
-                "filename":     filename,
-                "format":       fmt,
-                "total_pages":  pages,
-                "chunks":       chunks,
-                "uploaded_at":  uploaded_at,
+                "document_id": doc_id,
+                "filename":    filename,
+                "format":      fmt,
+                "total_pages": pages,
+                "chunks":      chunks,
+                "uploaded_at": uploaded_at,
             })
         return {"total": len(docs), "documents": docs}
     except Exception as e:
@@ -584,22 +648,24 @@ async def list_documents():
     description="Permanently removes a document, its parent pages, and all vector embeddings.",
     tags=["Management"],
 )
-async def delete_document(doc_id: str = Path(..., description="Document ID to delete.")):
+async def delete_document(
+    doc_id: str = Path(..., description="Document ID to delete."),
+):
     try:
-        row = db_fetchone("SELECT filename, file_format FROM documents_registry WHERE doc_id=?", (doc_id,))
+        row = db_fetchone(
+            "SELECT filename, file_format FROM documents_registry WHERE doc_id=?", (doc_id,)
+        )
         if not row:
             raise HTTPException(404, f"Document '{doc_id}' not found.")
         _delete_document(doc_id, row[1] or "pdf")
-        return {"message": f"✅ '{row[0]}' deleted.", "document_id": doc_id}
+        return {"message": f"'{row[0]}' deleted.", "document_id": doc_id}
     except HTTPException:
         raise
     except Exception as e:
         raise HTTPException(500, f"Deletion failed: {e}")
 
 
-# ─────────────────────────────────────────────
 # SECTION 9: CACHE
-# ─────────────────────────────────────────────
 
 @app.delete(
     "/cache",
@@ -608,7 +674,5 @@ async def delete_document(doc_id: str = Path(..., description="Document ID to de
     tags=["System"],
 )
 async def clear_cache():
-    global faiss_index, cache_texts
-    faiss_index = faiss.IndexFlatL2(FAISS_DIM)
-    cache_texts = {}
-    return {"message": "✅ Cache cleared.", "entries": 0}
+    _clear_cache_internal()
+    return {"message": "Cache cleared.", "entries": 0}
