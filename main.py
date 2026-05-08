@@ -419,7 +419,7 @@ def process_document_bg(job_id: str, tmp_path: str, filename: str, fmt: str):
             print(f"Warning: Temp file delete nahi ho payi: {e}")
 
 
-# --- NAYA UPLOAD ENDPOINT (Purana wala ud gaya) ---
+# Upload
 @app.post(
     "/upload",
     summary="Upload a Document (Async)",
@@ -436,7 +436,7 @@ async def upload_document(
     fmt = ext.lstrip(".")
     job_id = str(uuid.uuid4())
 
-    # Pehle file ko securely save karo taaki background task use padh sake
+    # saving file file first to read
     try:
         fd, tmp_path = tempfile.mkstemp(suffix=ext)
         os.close(fd)
@@ -445,16 +445,16 @@ async def upload_document(
     except Exception as e:
         raise HTTPException(500, f"Failed to save uploaded file: {e}")
 
-    # Job initialize karo
+    # Job initialize
     JOB_STORE[job_id] = {"status": "processing", "message": "File received. Waiting in queue..."}
 
-    # Background task me bhejo
+    # Send to Background task
     background_tasks.add_task(process_document_bg, job_id, tmp_path, file.filename, fmt)
 
     return {"job_id": job_id, "status": "processing", "message": "File uploaded successfully."}
 
 
-# --- POLLING KE LIYE NAYA ENDPOINT ---
+# POLLING  ENDPOINT 
 @app.get("/upload/status/{job_id}", tags=["Ingestion"])
 async def get_upload_status(job_id: str):
     if job_id not in JOB_STORE:
@@ -463,7 +463,6 @@ async def get_upload_status(job_id: str):
 
 
 # SECTION 7: QUERY
-
 rag_prompt = ChatPromptTemplate.from_template("""
 You are an expert technical assistant. Answer using ONLY the context below. Do not hallucinate.
 If the context contains lists or bullet points relevant to the question, include them verbatim.
@@ -567,7 +566,7 @@ async def query_documents(req: QueryRequest):
         # FIX: normalise FlashRank output regardless of version
         reranked = [_normalize_rerank_result(r) for r in raw_reranked]
 
-        # Build smart context window
+        # smart context window
         context = ""
         for chunk in reranked:
             meta = chunk.get("meta", {})
@@ -589,7 +588,7 @@ async def query_documents(req: QueryRequest):
             {"context": context, "question": req.question}
         )
 
-        # Group sources
+        # Grouping  sources
         docs_map = {}
         for chunk in reranked:
             meta     = chunk.get("meta", {})

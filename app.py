@@ -82,14 +82,12 @@ st.markdown("""
     </style>
 """, unsafe_allow_html=True)
 
-# ==========================================
 # SIDEBAR NAVIGATION & TELEMETRY
-# ==========================================
+
 st.sidebar.title("⌘ OmniDoc-AI")
 st.sidebar.caption("Intelligent Document Retrieval Engine")
 st.sidebar.markdown("<br>", unsafe_allow_html=True)
 
-# Sleek Modern Symbols
 nav_choice = st.sidebar.radio("", ["✦ Query Engine", "⎈ Control Panel", "⌬ Architecture"])
 
 st.sidebar.markdown("<br><br>", unsafe_allow_html=True)
@@ -237,7 +235,7 @@ elif nav_choice == "⎈ Control Panel":
 
     st.markdown("<hr>", unsafe_allow_html=True)
 
-    # --- VECTOR DB REGISTRY ---
+    #  VECTOR DB REGISTRY 
     st.subheader("Vector DB Registry")
     st.caption("Manage isolated vector chunks across your local database.")
     
