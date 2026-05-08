@@ -96,7 +96,7 @@ st.sidebar.markdown("<br><br>", unsafe_allow_html=True)
 st.sidebar.markdown("### System Telemetry")
 
 try:
-    health_res = requests.get(f"{API_URL}/health")
+    health_res = requests.get(f"{API_URL}/health", timeout= 10)
     if health_res.status_code == 200:
         engines_data = health_res.json().get("engines", {})
         for component, status in engines_data.items():
@@ -117,7 +117,7 @@ if nav_choice == "✦ Query Engine":
     
     doc_options = {"Global Search (All Documents)": ""}
     try:
-        docs_res = requests.get(f"{API_URL}/documents")
+        docs_res = requests.get(f"{API_URL}/documents", timeout=10)
         if docs_res.status_code == 200:
             for d in docs_res.json().get("documents", []):
                 doc_options[d["filename"]] = d["document_id"]
@@ -134,7 +134,8 @@ if nav_choice == "✦ Query Engine":
             payload = {"question": query_text, "doc_id": doc_options[selected_filename]}
             with st.spinner("Extracting context & reranking..."):
                 try:
-                    res = requests.post(f"{API_URL}/query", json=payload)
+                    # Yahan pe timeout=(10, 300) lagaya hai
+                    res = requests.post(f"{API_URL}/query", json=payload, timeout=(10, 300))
                     if res.status_code == 200:
                         data = res.json()
                         st.markdown("### Response")
@@ -147,6 +148,8 @@ if nav_choice == "✦ Query Engine":
                                 st.caption(f"↳ **{s['filename']}** (Pages: {s['page']})")
                     else:
                         st.error(f"Engine Error: {res.text}")
+                except requests.exceptions.ReadTimeout:
+                    st.error("Query took too long to execute. The model might be overloaded.")
                 except Exception as e:
                     st.error(f"Connection lost: {e}")
 
@@ -168,23 +171,51 @@ elif nav_choice == "⎈ Control Panel":
     
     if st.button("Process & Index Payload"):
         if uploaded_file is not None:
-            with st.spinner("Vectorizing..."):
-                try:
-                    files = {"file": (uploaded_file.name, uploaded_file.getvalue(), uploaded_file.type)}
-                    res = requests.post(f"{API_URL}/upload", files=files)
-                    if res.status_code == 200:
-                        st.success("Indexed successfully!")
-                        time.sleep(1)
-                        st.session_state.uploader_key = str(uuid.uuid4())
-                        st.rerun()
-                    else:
-                        try:
-                            err_msg = res.json().get("detail", res.text)
-                        except Exception:
-                            err_msg = res.text
-                        st.error(f"Ingestion rejected: {err_msg}")
-                except Exception as e:
-                    st.error(f"Connection failed: {e}")
+            status_container = st.empty()
+            status_container.info("Uploading file to engine...")
+            
+            try:
+                files = {"file": (uploaded_file.name, uploaded_file.getvalue(), uploaded_file.type)}
+                res = requests.post(f"{API_URL}/upload", files=files, timeout=(10, 120))
+                
+                if res.status_code == 200:
+                    job_id = res.json().get("job_id")
+                    
+                    while True:
+                        status_res = requests.get(f"{API_URL}/upload/status/{job_id}", timeout=10)
+                        if status_res.status_code == 200:
+                            status_data = status_res.json()
+                            state = status_data.get("status")
+                            msg = status_data.get("message", "")
+                            
+                            if state == "done":
+                                status_container.success(f"{msg}")
+                                time.sleep(2)
+                                st.session_state.uploader_key = str(uuid.uuid4())
+                                st.rerun()
+                                break
+                                
+                            elif state == "failed":
+                                status_container.error(f"Ingestion rejected: {msg}")
+                                break
+                                
+                            else:
+                                status_container.info(f"{msg}")
+                        else:
+                            status_container.error("Connection lost while checking status.")
+                            break
+                        time.sleep(2)    
+                else:
+                    try:
+                        err_msg = res.json().get("detail", res.text)
+                    except Exception:
+                        err_msg = res.text
+                    status_container.error(f"Upload failed: {err_msg}")
+                    
+            except requests.exceptions.ReadTimeout:
+                 status_container.error("Upload took too long. Check your network.")
+            except Exception as e:
+                status_container.error(f"Connection failed: {e}")
         else:
             st.warning("Provide a payload first.")
 
@@ -194,7 +225,7 @@ elif nav_choice == "⎈ Control Panel":
     st.caption("Purge the FAISS Semantic Cache to force fresh LLM inferences for repeated queries.")
     if st.button("Purge Semantic Cache"):
         try:
-            res = requests.delete(f"{API_URL}/cache")
+            res = requests.delete(f"{API_URL}/cache", timeout=10)
             if res.status_code == 200:
                 st.success("Cache purged.")
                 time.sleep(1)
@@ -211,7 +242,7 @@ elif nav_choice == "⎈ Control Panel":
     st.caption("Manage isolated vector chunks across your local database.")
     
     try:
-        docs_res = requests.get(f"{API_URL}/documents")
+        docs_res = requests.get(f"{API_URL}/documents", timeout=10)
         if docs_res.status_code == 200:
             docs = docs_res.json().get("documents", [])
             if not docs:
@@ -223,11 +254,17 @@ elif nav_choice == "⎈ Control Panel":
                     c1.markdown(f"**{d['filename']}**")
                     c2.caption(f"{d['total_pages']} pgs | {d['format'].upper()}")
                     if c3.button("Drop", key=f"del_{d['document_id']}", use_container_width=True):
-                        del_res = requests.delete(f"{API_URL}/documents/{d['document_id']}")
+                        del_res = requests.delete(f"{API_URL}/documents/{d['document_id']}", timeout=10)
                         if del_res.status_code == 200:
                             st.success("Dropped.")
                             time.sleep(1)
                             st.rerun()
+                        else:
+                            try:
+                                err_msg = del_res.json().get("detail", del_res.text)
+                            except Exception:
+                                err_msg = del_res.text
+                            st.error(f"Drop failed: {err_msg}")
                     st.markdown("</div>", unsafe_allow_html=True)
     except Exception as e:
         st.error(f"Could not load registry: {e}")
@@ -238,42 +275,44 @@ elif nav_choice == "⎈ Control Panel":
 elif nav_choice == "⌬ Architecture":
     st.title("⌬ System Architecture")
     st.markdown("### OmniDoc-AI Core Pipeline")
-    st.caption("A highly optimized, fully local Retrieval-Augmented Generation (RAG) engine designed for zero-latency caching, data privacy, and strict contextual grounding.")
+    st.caption("A highly optimized, fully local Retrieval-Augmented Generation (RAG) engine designed for low-latency caching, strict contextual grounding, and absolute data privacy.")
     
     st.markdown("---")
 
-    st.markdown("#### Smart Ingestion & Chunking")
+    st.markdown("#### 1. Smart Ingestion & State Management")
     st.markdown("""
-    * **Parent-Child Document Mapping:** Documents aren't just blindly chopped up. Text is dynamically split using `RecursiveCharacterTextSplitter`. 
-    * Smaller 'child' chunks are vectorized for hyper-accurate search hits, while full 'parent' pages are stored in SQLite. This ensures the LLM always gets complete sentences, practically eliminating hallucination from cut-off context.
+    * **Asynchronous Processing:** Payloads are processed in a background queue, allowing the UI to remain fully responsive during heavy document chunking and vectorization.
+    * **Semantic De-duplication:** Employs SHA-256 hashing and Jaccard Similarity (Word Set analysis) to detect exact duplicates and automatically version-control slightly modified documents, preventing vector bloat.
+    * **Parent-Child Mapping:** Text is dynamically split using `RecursiveCharacterTextSplitter`. Smaller chunks are vectorized for hyper-accurate search hits, while full 'parent' pages are stored in SQLite to ensure the LLM receives complete sentences.
     """)
 
-    st.markdown("#### Isolated Vector Storage")
+    st.markdown("#### 2. Isolated & Targeted Vector Storage")
     st.markdown("""
     * **Engine:** `ChromaDB`
-    * **Format Isolation:** PDF and DOCX embeddings are stored in completely separate vector collections (`pdf_docs` & `docx_docs`). This prevents cross-format data collision and keeps the retrieval space clean.
+    * **Format Isolation:** PDF and DOCX embeddings are housed in completely separate vector collections (`pdf_docs` & `docx_docs`) to prevent cross-format data collision.
+    * **Metadata Filtering:** Supports targeted retrieval by passing `doc_id` metadata, allowing the engine to instantly narrow the search scope to a specific document for maximum accuracy.
     """)
 
-    st.markdown("#### High-Dimensional Embedding")
+    st.markdown("#### 3. High-Dimensional Embedding")
     st.markdown("""
     * **Model:** `BAAI/bge-small-en-v1.5` (via FastEmbed)
-    * Generates 384-dimensional semantic vectors entirely locally. Bypasses third-party cloud API latency and keeps all proprietary document data on-device.
+    * Generates 384-dimensional semantic vectors entirely locally. Bypasses third-party cloud API latency and keeps all proprietary document data strictly on-device.
     """)
 
-    st.markdown("#### The Memory Matrix (Semantic Cache)")
+    st.markdown("#### 4. The Memory Matrix (Semantic Cache)")
     st.markdown("""
     * **Layer:** `FAISS L2 Index`
     * Acts as the absolute first line of defense. Incoming queries are vectorized and checked against a localized FAISS index. If a semantically identical question was asked recently (L2 Distance < 0.15), the system bypasses the LLM entirely and returns the cached answer in milliseconds.
     """)
 
-    st.markdown("#### Precision Reranking")
+    st.markdown("#### 5. Precision Reranking")
     st.markdown("""
     * **Engine:** `FlashRank`
-    * Standard vector searches often return loosely related garbage. FlashRank intercepts the raw chunks from ChromaDB and cross-evaluates them against the user's specific query, strictly ordering them by logical relevance before they enter the prompt window.
+    * Standard vector searches often return loosely related context. FlashRank intercepts the raw chunks from ChromaDB and cross-evaluates them against the specific query, strictly ordering them by logical relevance before they enter the prompt window.
     """)
 
-    st.markdown("#### Local Generative Inference")
+    st.markdown("#### 6. Local Generative Synthesis & Citation")
     st.markdown("""
     * **Model:** `phi3.5:latest` (via Ollama)
-    * The final, reranked context is injected into a strict, instruction-tuned prompt. The local LLM synthesizes the final answer securely, with zero external API dependencies.
+    * The final, reranked context is injected into a strict, instruction-tuned prompt. The local LLM synthesizes the answer securely and guarantees traceability by returning exact document names and **page numbers** for every piece of sourced information.
     """)

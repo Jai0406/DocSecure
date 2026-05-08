@@ -8,8 +8,9 @@ import threading
 import numpy as np
 import faiss
 import re
+import time
 from contextlib import asynccontextmanager
-from fastapi import FastAPI, UploadFile, File, HTTPException, Path
+from fastapi import FastAPI, UploadFile, File, HTTPException, Path,BackgroundTasks
 from typing import Optional
 from pydantic import BaseModel
 from langchain_community.document_loaders import PyPDFLoader
@@ -294,7 +295,6 @@ async def health_check():
             "FlashRank": "ok",
             "LLM (phi3.5)": "ok",
             "Database (ChromaDB)": "ok",
-            "Semantic Cache": f"{faiss_index.ntotal} entries"
         }
     }
 
@@ -303,37 +303,18 @@ async def health_check():
 EXACT_THRESHOLD  = 0.97
 UPDATE_THRESHOLD = 0.50
 
-@app.post(
-    "/upload",
-    summary="Upload a Document",
-    description="""
-Accepts **PDF** or **DOCX** files only.
+JOB_STORE = {}
 
-PDF and DOCX are stored in separate vector collections — you can upload both formats of the same document without conflict.
+def _cleanup_job(job_id: str, delay: int = 300):
+    """5 minute (300 sec) baad memory se job entry clear karega"""
+    time.sleep(delay)
+    JOB_STORE.pop(job_id, None)
 
-**Automatic duplicate and version handling (per format):**
-- Same file re-uploaded → blocked
-- Same content, different filename → blocked
-- Updated version (similar content, different pages) → old version auto-replaced
-- New content → indexed fresh
-""",
-    tags=["Ingestion"],
-)
-async def upload_document(
-    file: UploadFile = File(..., description="PDF or DOCX file."),
-):
-    ext = os.path.splitext(file.filename)[1].lower()
-    if ext not in [".pdf", ".docx"]:
-        raise HTTPException(400, "Only PDF and DOCX files are accepted.")
-
-    fmt    = ext.lstrip(".")
-    doc_id = str(uuid.uuid4())
-
-    tmp_path = None
+# --- NAYA BACKGROUND FUNCTION ---
+def process_document_bg(job_id: str, tmp_path: str, filename: str, fmt: str):
     try:
-        with tempfile.NamedTemporaryFile(delete=False, suffix=ext) as tmp:
-            shutil.copyfileobj(file.file, tmp)
-            tmp_path = tmp.name
+        doc_id = str(uuid.uuid4())
+        JOB_STORE[job_id]["message"] = "Analyzing file hash..."
 
         # 1. Byte-exact check
         fhash    = compute_file_hash(tmp_path)
@@ -341,14 +322,18 @@ async def upload_document(
             "SELECT doc_id, filename FROM documents_registry WHERE file_hash=?", (fhash,)
         )
         if existing:
-            raise HTTPException(409, f"File already exists as '{existing[1]}' (id: {existing[0]}).")
+            JOB_STORE[job_id] = {"status": "failed", "message": f"File already exists as '{existing[1]}' (id: {existing[0]})."}
+            return
 
         # 2. Load pages
+        JOB_STORE[job_id]["message"] = "Extracting text & pages..."
         pages = PyPDFLoader(tmp_path).load() if fmt == "pdf" else load_docx_pages(tmp_path)
         if not pages:
-            raise HTTPException(422, "Document has no readable text.")
+            JOB_STORE[job_id] = {"status": "failed", "message": "Document has no readable text."}
+            return
 
-        # 3. Content checks — same format only
+        # 3. Content checks
+        JOB_STORE[job_id]["message"] = "Checking for semantic duplicates..."
         words     = extract_clean_words(pages)
         text_hash = compute_text_hash(words)
 
@@ -357,7 +342,8 @@ async def upload_document(
             (text_hash, fmt),
         )
         if dup:
-            raise HTTPException(409, f"Identical {fmt.upper()} already exists as '{dup[1]}' (id: {dup[0]}).")
+            JOB_STORE[job_id] = {"status": "failed", "message": f"Identical {fmt.upper()} already exists as '{dup[1]}' (id: {dup[0]})."}
+            return
 
         best_id, best_name, best_sim = None, None, 0.0
         for eid, ename, ewset in db_fetchall(
@@ -367,17 +353,16 @@ async def upload_document(
                 continue
             sim = jaccard_similarity(words, set(ewset.split(",")))
             if sim >= EXACT_THRESHOLD:
-                raise HTTPException(
-                    409,
-                    f"{fmt.upper()} content is {sim*100:.1f}% identical to '{ename}' (id: {eid}). Possibly renamed.",
-                )
+                JOB_STORE[job_id] = {"status": "failed", "message": f"{fmt.upper()} content is {sim*100:.1f}% identical to '{ename}'. Possibly renamed."}
+                return
             if sim > best_sim:
                 best_id, best_name, best_sim = eid, ename, sim
 
         replaced_id   = best_id   if best_sim >= UPDATE_THRESHOLD else None
         replaced_name = best_name if best_sim >= UPDATE_THRESHOLD else None
 
-        # 4. Chunk into parent + child records
+        # 4. Chunking & Vectorizing
+        JOB_STORE[job_id]["message"] = "Chunking and creating vector embeddings (This takes time)..."
         splitter       = RecursiveCharacterTextSplitter(chunk_size=400, chunk_overlap=50)
         parent_records = []
         child_chunks   = []
@@ -392,20 +377,21 @@ async def upload_document(
                 child.metadata = {
                     "parent_id":   pid,
                     "doc_id":      doc_id,
-                    "doc_name":    file.filename,
+                    "doc_name":    filename,
                     "file_format": fmt,
                 }
                 child_chunks.append(child)
 
-        # 5. Atomic replace + insert
+        # 5. Atomic DB updates
+        JOB_STORE[job_id]["message"] = "Saving to isolated Vector Database..."
         if replaced_id:
-            _delete_document(replaced_id, fmt)   # also clears cache
+            _delete_document(replaced_id, fmt)
 
         db_execute(
             "INSERT INTO documents_registry "
             "(doc_id, filename, file_format, total_pages, file_hash, text_hash, word_set) "
             "VALUES (?, ?, ?, ?, ?, ?, ?)",
-            (doc_id, file.filename, fmt, len(pages), fhash, text_hash, ",".join(sorted(words))),
+            (doc_id, filename, fmt, len(pages), fhash, text_hash, ",".join(sorted(words))),
         )
         if parent_records:
             db_executemany("INSERT INTO parent_pages (id, text_content) VALUES (?, ?)", parent_records)
@@ -418,23 +404,62 @@ async def upload_document(
             else f"{fmt.upper()} indexed successfully."
         )
 
-        return {
-            "message":              msg,
-            "document_id":          doc_id,
-            "filename":             file.filename,
-            "format":               fmt,
-            "pages_indexed":        len(parent_records),
-            "replaced_document_id": replaced_id,
-        }
+        JOB_STORE[job_id] = {"status": "done", "message": msg}
+        threading.Thread(target=_cleanup_job, args=(job_id,), daemon=True).start()
 
-    except HTTPException:
-        raise
     except Exception as e:
-        raise HTTPException(500, f"Processing error: {e}")
+        JOB_STORE[job_id] = {"status": "failed", "message": f"Processing error: {e}"}
+        threading.Thread(target=_cleanup_job, args=(job_id,), daemon=True).start()
     finally:
-        # FIX: safe cleanup — tmp_path may be None if NamedTemporaryFile itself failed
-        if tmp_path and os.path.exists(tmp_path):
-            os.remove(tmp_path)
+        # Pura hone ke baad temp file safely delete kar do
+        try:
+            if os.path.exists(tmp_path):
+                os.remove(tmp_path)
+        except Exception as e:
+            print(f"Warning: Temp file delete nahi ho payi: {e}")
+
+
+# --- NAYA UPLOAD ENDPOINT (Purana wala ud gaya) ---
+@app.post(
+    "/upload",
+    summary="Upload a Document (Async)",
+    tags=["Ingestion"]
+)
+async def upload_document(
+    background_tasks: BackgroundTasks,
+    file: UploadFile = File(..., description="PDF or DOCX file.")
+):
+    ext = os.path.splitext(file.filename)[1].lower()
+    if ext not in [".pdf", ".docx"]:
+        raise HTTPException(400, "Only PDF and DOCX files are accepted.")
+
+    fmt = ext.lstrip(".")
+    job_id = str(uuid.uuid4())
+
+    # Pehle file ko securely save karo taaki background task use padh sake
+    try:
+        fd, tmp_path = tempfile.mkstemp(suffix=ext)
+        os.close(fd)
+        with open(tmp_path, "wb") as f:
+            shutil.copyfileobj(file.file, f)
+    except Exception as e:
+        raise HTTPException(500, f"Failed to save uploaded file: {e}")
+
+    # Job initialize karo
+    JOB_STORE[job_id] = {"status": "processing", "message": "File received. Waiting in queue..."}
+
+    # Background task me bhejo
+    background_tasks.add_task(process_document_bg, job_id, tmp_path, file.filename, fmt)
+
+    return {"job_id": job_id, "status": "processing", "message": "File uploaded successfully."}
+
+
+# --- POLLING KE LIYE NAYA ENDPOINT ---
+@app.get("/upload/status/{job_id}", tags=["Ingestion"])
+async def get_upload_status(job_id: str):
+    if job_id not in JOB_STORE:
+        raise HTTPException(404, "Job not found")
+    return JOB_STORE[job_id]
 
 
 # SECTION 7: QUERY
