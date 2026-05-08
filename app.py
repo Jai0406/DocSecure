@@ -79,6 +79,30 @@ st.markdown("""
         margin: 1rem 0 !important;
         border-color: #E2E8F0 !important;
     }
+
+    /* 8. Telemetry Dashboard Styling */
+    .telemetry-row {
+        display: flex;
+        justify-content: space-between;
+        align-items: center;
+        margin-bottom: 8px;
+    }
+    .telemetry-label {
+        font-size: 13px;
+        font-weight: 600;
+        color: #1E293B;
+    }
+    .telemetry-dot-ok { color: #10B981; margin-right: 6px; font-size: 12px; }
+    .telemetry-dot-err { color: #3B82F6; margin-right: 6px; font-size: 12px; }
+    .telemetry-badge {
+        font-size: 12px;
+        color: #475569;
+        background-color: #E2E8F0;
+        padding: 2px 8px;
+        border-radius: 12px;
+        text-transform: uppercase;
+        letter-spacing: 0.5px;
+    }
     </style>
 """, unsafe_allow_html=True)
 
@@ -94,19 +118,25 @@ st.sidebar.markdown("<br><br>", unsafe_allow_html=True)
 st.sidebar.markdown("### System Telemetry")
 
 try:
-    health_res = requests.get(f"{API_URL}/health", timeout= 10)
+    health_res = requests.get(f"{API_URL}/health", timeout=10)
     if health_res.status_code == 200:
         engines_data = health_res.json().get("engines", {})
         for component, status in engines_data.items():
-            if "ok" in str(status).lower():
-                st.sidebar.markdown(f"<small style='color:#10B981;'>●</small> <small><b>{component}</b> : {status}</small>", unsafe_allow_html=True)
-            else:
-                st.sidebar.markdown(f"<small style='color:#3B82F6;'>●</small> <small><b>{component}</b> : {status}</small>", unsafe_allow_html=True)
+            is_ok = "ok" in str(status).lower()
+            dot_class = "telemetry-dot-ok" if is_ok else "telemetry-dot-err"
+            st.sidebar.markdown(f"""
+                <div class="telemetry-row">
+                    <div>
+                        <span class="{dot_class}">●</span>
+                        <span class="telemetry-label">{component}</span>
+                    </div>
+                    <span class="telemetry-badge">{status}</span>
+                </div>
+            """, unsafe_allow_html=True)
     else:
         st.sidebar.error("Telemetry offline.")
 except Exception:
     st.sidebar.error("Backend offline.")
-
 
 # QUERY ENGINE
 
@@ -122,8 +152,8 @@ if nav_choice == "✦ Query Engine":
     except Exception:
         pass
     st.info("💡 **Performance Tip:** Designating a specific target document streamlines the vector search pipeline, significantly reducing query latency and enhancing resolution accuracy.")
-    selected_filename = st.selectbox("Target Node (Optional)", list(doc_options.keys()))
-    query_text = st.text_area("Initialize Query:", placeholder="Enter your prompt...", height=120)
+    selected_filename = st.selectbox("Select source file (Optional)", list(doc_options.keys()))
+    query_text = st.text_area("Enter your query", height=120)
 
     if st.button("Execute Query"):
         if not query_text.strip():
