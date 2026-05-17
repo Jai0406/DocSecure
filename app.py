@@ -468,8 +468,7 @@ elif nav_choice == "▦ Data Registry":
         selected_emps = st.multiselect(
             "Select Employees (leave blank = Admin-only document)",
             list(emp_dict.keys()),
-            key="vault_emps",
-        )
+            key="vault_emps",)
 
         form_submitted = st.form_submit_button("Encrypt & Process Payload")
 
@@ -505,8 +504,8 @@ elif nav_choice == "▦ Data Registry":
             status_res = requests.get(
                 f"{API_URL}/upload/status/{st.session_state.upload_job_id}",
                 headers=get_headers(),
-                timeout=10,
-            )
+                timeout=10,)
+            
             if status_res.status_code == 200:
                 s_data = status_res.json()
                 status = s_data.get("status")
