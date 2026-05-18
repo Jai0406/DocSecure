@@ -1,19 +1,21 @@
 import os
-import sqlite3
+import re
+import csv
+import json
 import uuid
-import tempfile
+import time
+import faiss
 import pickle
 import hashlib
+import sqlite3
+import shutil
+import tempfile
 import threading
 import numpy as np
-import faiss
-import re
-import json
-import csv
-import time
 from contextlib import asynccontextmanager
-from fastapi import FastAPI, UploadFile, File, HTTPException, Path, BackgroundTasks, Header, Form
 from typing import Optional, List
+
+from fastapi import FastAPI, UploadFile, File, HTTPException, Path, BackgroundTasks, Header, Form
 from pydantic import BaseModel
 from langchain_community.document_loaders import PyPDFLoader
 from langchain_text_splitters import RecursiveCharacterTextSplitter
@@ -24,7 +26,6 @@ from langchain_chroma import Chroma
 from langchain_ollama import ChatOllama
 from flashrank import Ranker, RerankRequest
 import docx as python_docx
-import shutil
 
 
 DB_FILE = "document_store.db"
@@ -125,9 +126,7 @@ _cur.execute("""
 """)
 conn.commit()
 
-_stale = _cur.execute(
-    "SELECT doc_id FROM documents_registry WHERE word_set IS NULL"
-).fetchall()
+_stale = _cur.execute("SELECT doc_id FROM documents_registry WHERE word_set IS NULL").fetchall()
 if _stale:
     print(f"Backfilling word_set for {len(_stale)} document(s)...")
     for (did,) in _stale:
@@ -137,16 +136,11 @@ if _stale:
         if rows:
             txt  = " ".join(r[0] for r in rows if r[0])
             wset = ",".join(sorted(set(re.findall(r'[a-z]{3,}', txt.lower()))))
-            _cur.execute(
-                "UPDATE documents_registry SET word_set=? WHERE doc_id=?", (wset, did)
-            )
+            _cur.execute("UPDATE documents_registry SET word_set=? WHERE doc_id=?", (wset, did))
     conn.commit()
 
-_admin_check = _cur.execute(
-    "SELECT COUNT(*) FROM users WHERE role='admin'"
-).fetchone()[0]
-
-ADMIN_SAT = os.environ.get("ADMIN_SAT_TOKEN", "")
+_admin_check = _cur.execute("SELECT COUNT(*) FROM users WHERE role='admin'").fetchone()[0]
+ADMIN_SAT    = os.environ.get("ADMIN_SAT_TOKEN", "")
 
 if _admin_check == 0:
     if not ADMIN_SAT:
@@ -154,7 +148,7 @@ if _admin_check == 0:
     _cur.execute(
         "INSERT INTO users (user_id, emp_id, first_name, last_name, department, reporting_manager, role, sat_token) "
         "VALUES (?,?,?,?,?,?,?,?)",
-        (str(uuid.uuid4()), "EMP-ADMIN-001", "Super", "Admin", "IT", "N/A", "admin", ADMIN_SAT)
+        (str(uuid.uuid4()), "EMP-ADMIN-001", "Super", "Admin", "IT", "N/A", "admin", ADMIN_SAT),
     )
     conn.commit()
     print(f"\n{'='*55}")
@@ -164,9 +158,7 @@ if _admin_check == 0:
     print(f"{'='*55}\n")
 else:
     if ADMIN_SAT:
-        _cur.execute(
-            "UPDATE users SET sat_token=? WHERE role='admin'", (ADMIN_SAT,)
-        )
+        _cur.execute("UPDATE users SET sat_token=? WHERE role='admin'", (ADMIN_SAT,))
         conn.commit()
 
 _cur.close()
@@ -213,26 +205,27 @@ def db_executemany(sql, records):
         conn.commit()
 
 
+def make_user_dict(row) -> dict:
+    return {
+        "user_id":           row[0],
+        "emp_id":            row[1],
+        "first_name":        row[2],
+        "last_name":         row[3],
+        "full_name":         f"{row[2]} {row[3]}",
+        "department":        row[4],
+        "reporting_manager": row[5],
+        "role":              row[6],
+    }
+
 def get_user_from_sat(sat: str):
     if not sat or not sat.strip():
         return None
     row = db_fetchone(
         "SELECT user_id, emp_id, first_name, last_name, department, reporting_manager, role "
         "FROM users WHERE sat_token=?",
-        (sat.strip(),)
+        (sat.strip(),),
     )
-    if not row:
-        return None
-    return {
-        "user_id":          row[0],
-        "emp_id":           row[1],
-        "first_name":       row[2],
-        "last_name":        row[3],
-        "full_name":        f"{row[2]} {row[3]}",
-        "department":       row[4],
-        "reporting_manager": row[5],
-        "role":             row[6],
-    }
+    return make_user_dict(row) if row else None
 
 def require_admin(sat: str):
     user = get_user_from_sat(sat)
@@ -253,15 +246,14 @@ def employee_has_doc_access(user: dict, allowed_employees_csv: str) -> bool:
         return True
     if not allowed_employees_csv or not allowed_employees_csv.strip():
         return False
-    allowed = [t.strip() for t in allowed_employees_csv.split(",") if t.strip()]
+    allowed  = [t.strip() for t in allowed_employees_csv.split(",") if t.strip()]
     user_sat = db_fetchone("SELECT sat_token FROM users WHERE user_id=?", (user["user_id"],))
     if not user_sat:
         return False
     return user_sat[0] in allowed
 
 def is_sensitive_query(question: str) -> bool:
-    q_lower = question.lower()
-    return any(kw in q_lower for kw in SENSITIVE_KEYWORDS)
+    return any(kw in question.lower() for kw in SENSITIVE_KEYWORDS)
 
 def log_audit(user: dict, question: str, answer_summary: str, sources: list, access_denied: bool = False):
     try:
@@ -271,19 +263,28 @@ def log_audit(user: dict, question: str, answer_summary: str, sources: list, acc
             "VALUES (?,?,?,?,?,?,?,?,?,?)",
             (
                 str(uuid.uuid4()),
-                user.get("user_id",   "unknown"),
-                user.get("emp_id",    "unknown"),
-                user.get("full_name", "unknown"),
-                user.get("role",      "unknown"),
-                user.get("department","unknown"),
+                user.get("user_id",    "unknown"),
+                user.get("emp_id",     "unknown"),
+                user.get("full_name",  "unknown"),
+                user.get("role",       "unknown"),
+                user.get("department", "unknown"),
                 question,
                 answer_summary[:200] if answer_summary else "",
                 json.dumps(sources),
                 1 if access_denied else 0,
-            )
+            ),
         )
     except Exception as e:
         print(f"Audit log write failed: {e}")
+
+def strip_sat_from_documents(sat_token: str):
+    rows = db_fetchall(
+        "SELECT doc_id, allowed_employees FROM documents_registry WHERE allowed_employees LIKE ?",
+        (f"%{sat_token}%",),
+    )
+    for doc_id, allowed_csv in rows:
+        updated = ",".join(t.strip() for t in allowed_csv.split(",") if t.strip() and t.strip() != sat_token)
+        db_execute("UPDATE documents_registry SET allowed_employees=? WHERE doc_id=?", (updated, doc_id))
 
 
 print("Loading FastEmbed (BAAI/bge-small-en-v1.5)...")
@@ -297,31 +298,34 @@ SYSTEM_THREADS = int(os.environ.get("AEGISMIND_THREADS", 4))
 print("Connecting to Phi-3.5 via Ollama...")
 llm = ChatOllama(model="phi3.5:latest", temperature=0.2, num_ctx=2048, num_thread=SYSTEM_THREADS)
 
-CHROMA_DIR    = "chroma_db"
-chroma_pdf    = Chroma(persist_directory=CHROMA_DIR, collection_name="pdf_docs",  embedding_function=embedder)
-chroma_docx   = Chroma(persist_directory=CHROMA_DIR, collection_name="docx_docs", embedding_function=embedder)
-chroma_csv    = Chroma(persist_directory=CHROMA_DIR, collection_name="csv_data",  embedding_function=embedder)
-chroma_json   = Chroma(persist_directory=CHROMA_DIR, collection_name="json_logs", embedding_function=embedder)
-chroma_report = Chroma(persist_directory=CHROMA_DIR, collection_name="reports",   embedding_function=embedder)
+CHROMA_DIR = "chroma_db"
 
-CHROMA_COLLECTION_MAP = {
-    "json_log": chroma_json,
-    "audit":    chroma_json,
-    "csv":      chroma_csv,
-    "report":   chroma_report,
-    "document": chroma_pdf,
+CHROMA_COLLECTIONS: dict[str, Chroma] = {
+    "pdf":      Chroma(persist_directory=CHROMA_DIR, collection_name="pdf_docs",  embedding_function=embedder),
+    "docx":     Chroma(persist_directory=CHROMA_DIR, collection_name="docx_docs", embedding_function=embedder),
+    "csv":      Chroma(persist_directory=CHROMA_DIR, collection_name="csv_data",  embedding_function=embedder),
+    "json_log": Chroma(persist_directory=CHROMA_DIR, collection_name="json_logs", embedding_function=embedder),
+    "report":   Chroma(persist_directory=CHROMA_DIR, collection_name="reports",   embedding_function=embedder),
+}
+
+SOURCE_TYPE_TO_COLLECTION = {
+    "json_log": "json_log",
+    "audit":    "json_log",
+    "csv":      "csv",
+    "report":   "report",
+    "document": "pdf",
+}
+
+FORMAT_TO_COLLECTION = {
+    "csv":  "csv",
+    "json": "json_log",
+    "docx": "docx",
+    "pdf":  "pdf",
 }
 
 def get_chroma(fmt: str, source_type: str = "document") -> Chroma:
-    if source_type == "csv" or fmt == "csv":
-        return chroma_csv
-    if source_type in ("json_log", "audit") or fmt == "json":
-        return chroma_json
-    if source_type == "report":
-        return chroma_report
-    if fmt == "docx":
-        return chroma_docx
-    return chroma_pdf
+    key = SOURCE_TYPE_TO_COLLECTION.get(source_type) or FORMAT_TO_COLLECTION.get(fmt, "pdf")
+    return CHROMA_COLLECTIONS[key]
 
 def route_query_to_sources(question: str) -> List[str]:
     q_lower = question.lower()
@@ -468,19 +472,19 @@ async def lifespan(app: FastAPI):
 
 
 app = FastAPI(
-    title="OmniDoc Enterprise RAG",
-    version="2.0",
+    title="AegisMind AI (RAG)",
+    version="1.0",
     description="""
 A production-grade, secure, context-aware RAG pipeline for enterprise data.
 
 **Auth:** Every endpoint requires an `X-Sat-Token` header (Secure Access Token).
 
 **Two roles exist:**
-- `admin` — full access: create users, upload docs, assign access, delete, view audit logs.
-- `employee` — can only query documents that have been explicitly assigned to them by the admin.
+- `admin` — full access: create/delete users, upload docs, assign ACL, delete docs, view audit logs.
+- `employee` — can only query documents explicitly assigned to them by the admin.
 
-**Document access is per-employee (ACL-based), not role-based.** Admin picks which employees
-can see each document at upload time. Employees only see what they are allowed to see — nothing else.
+**Document access is per-employee (ACL-based).** Admin picks which employees
+can see each document at upload time. Employees see nothing else.
 
 **All queries are audit-logged** with employee ID, name, department, and sources accessed.
 """,
@@ -504,6 +508,7 @@ EMPLOYEE QUESTION:
 {question}
 
 ANSWER (clear, easily digestible explanation, strictly grounded in the provided facts):""")
+
 
 class QueryRequest(BaseModel):
     question: str
@@ -531,7 +536,7 @@ class CreateUserRequest(BaseModel):
     model_config = {
         "json_schema_extra": {
             "example": {
-                "emp_id":            "EMP-2024-042",
+                "emp_id":            "EMP-042",
                 "first_name":        "Rahul",
                 "last_name":         "Sharma",
                 "department":        "Finance",
@@ -562,14 +567,9 @@ def process_document_bg(
         JOB_STORE[job_id]["message"] = "Analyzing file..."
 
         fhash    = compute_file_hash(tmp_path)
-        existing = db_fetchone(
-            "SELECT doc_id, filename FROM documents_registry WHERE file_hash=?", (fhash,)
-        )
+        existing = db_fetchone("SELECT doc_id, filename FROM documents_registry WHERE file_hash=?", (fhash,))
         if existing:
-            JOB_STORE[job_id] = {
-                "status":  "failed",
-                "message": f"This file already exists as '{existing[1]}' (id: {existing[0]}).",
-            }
+            JOB_STORE[job_id] = {"status": "failed", "message": f"This file already exists as '{existing[1]}' (id: {existing[0]})."}
             return
 
         JOB_STORE[job_id]["message"] = "Extracting text..."
@@ -597,10 +597,7 @@ def process_document_bg(
             (text_hash, fmt),
         )
         if dup:
-            JOB_STORE[job_id] = {
-                "status":  "failed",
-                "message": f"Identical {fmt.upper()} already exists as '{dup[1]}' (id: {dup[0]}).",
-            }
+            JOB_STORE[job_id] = {"status": "failed", "message": f"Identical {fmt.upper()} already exists as '{dup[1]}' (id: {dup[0]})."}
             return
 
         best_id, best_name, best_sim = None, None, 0.0
@@ -611,10 +608,7 @@ def process_document_bg(
                 continue
             sim = jaccard_similarity(words, set(ewset.split(",")))
             if sim >= EXACT_THRESHOLD:
-                JOB_STORE[job_id] = {
-                    "status":  "failed",
-                    "message": f"{fmt.upper()} is {sim*100:.1f}% identical to '{ename}'. Looks like a rename.",
-                }
+                JOB_STORE[job_id] = {"status": "failed", "message": f"{fmt.upper()} is {sim*100:.1f}% identical to '{ename}'. Looks like a rename."}
                 return
             if sim > best_sim:
                 best_id, best_name, best_sim = eid, ename, sim
@@ -646,20 +640,14 @@ def process_document_bg(
 
         JOB_STORE[job_id]["message"] = "Saving to database and vector store..."
         if replaced_id:
-            prev = db_fetchone(
-                "SELECT file_format, source_type FROM documents_registry WHERE doc_id=?", (replaced_id,)
-            )
+            prev = db_fetchone("SELECT file_format, source_type FROM documents_registry WHERE doc_id=?", (replaced_id,))
             _delete_document(replaced_id, prev[0] if prev else fmt, prev[1] if prev else source_type)
 
         db_execute(
             "INSERT INTO documents_registry "
             "(doc_id, filename, file_format, source_type, total_pages, file_hash, text_hash, word_set, sensitivity, allowed_employees) "
             "VALUES (?,?,?,?,?,?,?,?,?,?)",
-            (
-                doc_id, filename, fmt, source_type, len(pages),
-                fhash, text_hash, ",".join(sorted(words)),
-                sensitivity, allowed_employee_sats,
-            ),
+            (doc_id, filename, fmt, source_type, len(pages), fhash, text_hash, ",".join(sorted(words)), sensitivity, allowed_employee_sats),
         )
         if parent_records:
             db_executemany("INSERT INTO parent_pages (id, text_content) VALUES (?,?)", parent_records)
@@ -688,8 +676,8 @@ def process_document_bg(
 @app.get("/health", summary="System Health", tags=["System"])
 async def health_check():
     return {
-        "status": "ok",
-        "version": "2.0",
+        "status":       "ok",
+        "version":      "2.1",
         "engines": {
             "embeddings":   "BAAI/bge-small-en-v1.5 (FastEmbed)",
             "reranker":     "FlashRank",
@@ -697,7 +685,7 @@ async def health_check():
             "vector_store": "ChromaDB (5 collections)",
             "cache":        f"FAISS ({faiss_index.ntotal} entries)",
         },
-        "auth_model": "SAT (Secure Access Token)",
+        "auth_model":   "SAT (Secure Access Token)",
         "access_model": "Per-employee ACL on every document",
     }
 
@@ -715,41 +703,24 @@ async def get_me(x_sat_token: Optional[str] = Header(None)):
 
 
 @app.post("/users/create", summary="Create Employee (Admin Only)", tags=["Admin"])
-async def create_user(
-    req:           CreateUserRequest,
-    x_sat_token:   Optional[str] = Header(None),
-):
+async def create_user(req: CreateUserRequest, x_sat_token: Optional[str] = Header(None)):
     require_admin(x_sat_token)
 
-    existing = db_fetchone("SELECT emp_id FROM users WHERE emp_id=?", (req.emp_id,))
-    if existing:
+    if db_fetchone("SELECT emp_id FROM users WHERE emp_id=?", (req.emp_id,)):
         raise HTTPException(400, f"Employee ID '{req.emp_id}' already exists.")
 
-    new_sat     = f"sat-{uuid.uuid4().hex}"
-    new_user_id = str(uuid.uuid4())
-
+    new_sat = f"sat-{uuid.uuid4().hex}"
     db_execute(
         "INSERT INTO users (user_id, emp_id, first_name, last_name, department, job_title, email, reporting_manager, role, sat_token) "
         "VALUES (?,?,?,?,?,?,?,?,?,?)",
-        (
-            new_user_id,
-            req.emp_id,
-            req.first_name,
-            req.last_name,
-            req.department,
-            req.job_title,
-            req.email,
-            req.reporting_manager,
-            "employee",
-            new_sat,
-        ),
+        (str(uuid.uuid4()), req.emp_id, req.first_name, req.last_name, req.department,
+         req.job_title, req.email, req.reporting_manager, "employee", new_sat),
     )
-
     return {
-        "message":    f"Employee '{req.first_name} {req.last_name}' created successfully.",
-        "emp_id":     req.emp_id,
-        "sat_token":  new_sat,
-        "note":       "Share this SAT token with the employee. It is their login credential.",
+        "message":   f"Employee '{req.first_name} {req.last_name}' created successfully.",
+        "emp_id":    req.emp_id,
+        "sat_token": new_sat,
+        "note":      "Share this SAT token with the employee. It is their login credential.",
     }
 
 
@@ -777,13 +748,35 @@ async def list_users(x_sat_token: Optional[str] = Header(None)):
         })
     return {"total": len(users), "employees": users}
 
+
+@app.delete("/users/delete/{emp_id}", summary="Delete Employee (Admin Only)", tags=["Admin"])
+async def delete_user(emp_id: str, x_sat_token: Optional[str] = Header(None)):
+    require_admin(x_sat_token)
+
+    if emp_id.upper().startswith("EMP-ADMIN"):
+        raise HTTPException(403, "Super Admin cannot be deleted.")
+
+    row = db_fetchone("SELECT user_id, sat_token FROM users WHERE emp_id=?", (emp_id,))
+    if not row:
+        raise HTTPException(404, f"Employee '{emp_id}' not found.")
+
+    sat_to_remove = row[1]
+    db_execute("DELETE FROM users WHERE emp_id=?", (emp_id,))
+
+    if sat_to_remove:
+        strip_sat_from_documents(sat_to_remove)
+        _clear_cache_internal()
+
+    return {"message": f"Employee {emp_id} permanently removed. Document ACLs cleaned up."}
+
+
 @app.post("/upload", summary="Upload Document (Admin Only)", tags=["Ingestion"])
 async def upload_document(
     background_tasks:      BackgroundTasks,
-    file:                  UploadFile = File(..., description="PDF, DOCX, CSV, or JSON file."),
-    source_type:           str = Form("document", description="document | csv | json_log | audit | report"),
-    sensitivity:           str = Form("general",  description="general | confidential | restricted"),
-    allowed_employee_sats: str = Form("",         description="Comma-separated SAT tokens of employees who can access this document. Leave empty to grant access to no one (admin-only doc)."),
+    file:                  UploadFile = File(...),
+    source_type:           str = Form("document"),
+    sensitivity:           str = Form("general"),
+    allowed_employee_sats: str = Form(""),
     x_sat_token:           Optional[str] = Header(None),
 ):
     require_admin(x_sat_token)
@@ -810,21 +803,13 @@ async def upload_document(
 
     JOB_STORE[job_id] = {"status": "processing", "message": "File received, queued for processing..."}
     background_tasks.add_task(
-        process_document_bg,
-        job_id, tmp_path, file.filename, fmt, source_type, sensitivity, allowed_employee_sats,
+        process_document_bg, job_id, tmp_path, file.filename, fmt, source_type, sensitivity, allowed_employee_sats,
     )
-    return {
-        "job_id":  job_id,
-        "status":  "processing",
-        "message": "Upload accepted. Poll /upload/status/{job_id} to track progress.",
-    }
+    return {"job_id": job_id, "status": "processing", "message": "Upload accepted. Poll /upload/status/{job_id} to track progress."}
 
 
 @app.get("/upload/status/{job_id}", summary="Upload Job Status", tags=["Ingestion"])
-async def get_upload_status(
-    job_id:      str,
-    x_sat_token: Optional[str] = Header(None),
-):
+async def get_upload_status(job_id: str, x_sat_token: Optional[str] = Header(None)):
     require_auth(x_sat_token)
     if job_id not in JOB_STORE:
         raise HTTPException(404, "Job not found or already expired.")
@@ -832,20 +817,13 @@ async def get_upload_status(
 
 
 @app.post("/query", summary="Query Documents", tags=["Query"])
-async def query_documents(
-    req:         QueryRequest,
-    x_sat_token: Optional[str] = Header(None),
-):
+async def query_documents(req: QueryRequest, x_sat_token: Optional[str] = Header(None)):
     user = require_auth(x_sat_token)
     role = user["role"]
 
     if is_sensitive_query(req.question) and role == "employee":
         log_audit(user, req.question, "BLOCKED: sensitive query", [], access_denied=True)
-        raise HTTPException(
-            403,
-            "Your query contains terms associated with restricted information. "
-            "Please reach out to your manager or the compliance team."
-        )
+        raise HTTPException(403, "Your query contains terms associated with restricted information. Please reach out to your manager or the compliance team.")
 
     try:
         q_vec = np.array([embedder.embed_query(req.question)], dtype=np.float32)
@@ -857,7 +835,7 @@ async def query_documents(
             with cache_lock:
                 dists, idxs = faiss_index.search(q_vec, k=1)
             if dists[0][0] < 0.15:
-                cache_key = int(idxs[0][0])
+                cache_key     = int(idxs[0][0])
                 with cache_lock:
                     cached_result = cache_texts.get(cache_key)
                 if cached_result is not None:
@@ -884,13 +862,11 @@ async def query_documents(
         if req.doc_id and req.doc_id.strip():
             doc_row = db_fetchone(
                 "SELECT file_format, source_type, sensitivity, allowed_employees FROM documents_registry WHERE doc_id=?",
-                (req.doc_id,)
+                (req.doc_id,),
             )
             if not doc_row:
                 raise HTTPException(404, f"Document '{req.doc_id}' not found.")
-            doc_fmt, doc_source, doc_sens, doc_allowed = (
-                doc_row[0] or "pdf", doc_row[1] or "document", doc_row[2] or "general", doc_row[3] or ""
-            )
+            doc_fmt, doc_source, _, doc_allowed = doc_row[0] or "pdf", doc_row[1] or "document", doc_row[2], doc_row[3] or ""
             if not employee_has_doc_access(user, doc_allowed):
                 log_audit(user, req.question, "BLOCKED: no ACL access to document", [], access_denied=True)
                 raise HTTPException(403, "You do not have access to this document.")
@@ -900,22 +876,25 @@ async def query_documents(
             routed_sources = route_query_to_sources(req.question)
             chunks = []
             for src_type in routed_sources:
-                target    = CHROMA_COLLECTION_MAP.get(src_type, chroma_pdf)
-                candidate = target.similarity_search(req.question, k=8)
+                collection_key = SOURCE_TYPE_TO_COLLECTION.get(src_type, "pdf")
+                candidate      = CHROMA_COLLECTIONS[collection_key].similarity_search(req.question, k=8)
                 for c in candidate:
-                    cdoc_id = c.metadata.get("doc_id", "")
-                    drow    = db_fetchone(
-                        "SELECT allowed_employees FROM documents_registry WHERE doc_id=?", (cdoc_id,)
+                    drow = db_fetchone(
+                        "SELECT allowed_employees FROM documents_registry WHERE doc_id=?",
+                        (c.metadata.get("doc_id", ""),)
                     )
                     if drow and employee_has_doc_access(user, drow[0]):
                         chunks.append(c)
 
             if not chunks:
-                fallback = chroma_pdf.similarity_search(req.question, k=6) + chroma_docx.similarity_search(req.question, k=6)
+                fallback = (
+                    CHROMA_COLLECTIONS["pdf"].similarity_search(req.question, k=6) +
+                    CHROMA_COLLECTIONS["docx"].similarity_search(req.question, k=6)
+                )
                 for c in fallback:
-                    cdoc_id = c.metadata.get("doc_id", "")
-                    drow    = db_fetchone(
-                        "SELECT allowed_employees FROM documents_registry WHERE doc_id=?", (cdoc_id,)
+                    drow = db_fetchone(
+                        "SELECT allowed_employees FROM documents_registry WHERE doc_id=?",
+                        (c.metadata.get("doc_id", ""),)
                     )
                     if drow and employee_has_doc_access(user, drow[0]):
                         chunks.append(c)
@@ -935,10 +914,7 @@ async def query_documents(
 
         raw_reranked = ranker.rerank(RerankRequest(
             query=req.question,
-            passages=[
-                {"id": str(i), "text": c.page_content, "meta": c.metadata}
-                for i, c in enumerate(chunks)
-            ],
+            passages=[{"id": str(i), "text": c.page_content, "meta": c.metadata} for i, c in enumerate(chunks)],
         ))[:4]
 
         reranked = [_normalize_rerank_result(r) for r in raw_reranked]
@@ -948,7 +924,6 @@ async def query_documents(
             meta      = chunk.get("meta", {})
             parent_id = meta.get("parent_id", "")
             doc_name  = meta.get("doc_name", "Unknown File")
-            
             row       = db_fetchone("SELECT text_content FROM parent_pages WHERE id=?", (parent_id,))
             if row:
                 parent  = row[0]
@@ -958,7 +933,7 @@ async def query_documents(
                     window = parent[max(0, pos - 300): pos + len(chunk.get("text", "")) + 300]
                     context += f"\n\n[Source File: {doc_name}]\n{window}"
                 else:
-                    context += f"\n\n[Source File: {doc_name}]\n{chunk.get('text','')}"
+                    context += f"\n\n[Source File: {doc_name}]\n{chunk.get('text', '')}"
 
         answer = await (rag_prompt | llm).ainvoke({"context": context, "question": req.question})
 
@@ -967,45 +942,41 @@ async def query_documents(
             meta     = chunk.get("meta", {})
             pid      = meta.get("parent_id", "")
             did      = meta.get("doc_id", "")
-            fname    = meta.get("doc_name", "")
-            src_type = meta.get("source_type", "document")
-            sens     = meta.get("sensitivity", "general")
             page_str = pid.split("_page_")[-1]
             page_num = str(int(page_str) + 1) if page_str.isdigit() else "unknown"
             if did not in docs_map:
                 docs_map[did] = {
-                    "filename":    fname,
+                    "filename":    meta.get("doc_name", ""),
                     "doc_id":      did,
-                    "source_type": src_type,
-                    "sensitivity": sens,
+                    "source_type": meta.get("source_type", "document"),
+                    "sensitivity": meta.get("sensitivity", "general"),
                     "pages":       set(),
                     "chunk_refs":  [],
                 }
             docs_map[did]["pages"].add(page_num)
             docs_map[did]["chunk_refs"].append(pid)
 
-        source_details = []
-        for d in docs_map.values():
-            sorted_pages = sorted(list(d["pages"]), key=lambda x: int(x) if x.isdigit() else x)
-            source_details.append({
+        source_details = [
+            {
                 "filename":    d["filename"],
                 "doc_id":      d["doc_id"],
                 "source_type": d["source_type"],
                 "sensitivity": d["sensitivity"],
-                "pages":       ", ".join(sorted_pages),
+                "pages":       ", ".join(sorted(d["pages"], key=lambda x: int(x) if x.isdigit() else x)),
                 "chunk_refs":  d["chunk_refs"],
-            })
+            }
+            for d in docs_map.values()
+        ]
 
-        confidence = compute_confidence(reranked)
-
+        confidence    = compute_confidence(reranked)
         response_data = {
-            "answer":     answer.content,
-            "llm":        getattr(llm, "model", "unknown_model"),
-            "sources":    source_details,
+            "answer":   answer.content,
+            "llm":      getattr(llm, "model", "unknown_model"),
+            "sources":  source_details,
             "confidence": confidence,
             "retrieval_trace": {
-                "cache_hit":       False,
-                "routed_to":       routed_sources if not req.doc_id else ["specific_doc"],
+                "cache_hit":        False,
+                "routed_to":        routed_sources if not req.doc_id else ["specific_doc"],
                 "chunks_retrieved": len(chunks),
                 "chunks_reranked":  len(reranked),
                 "queried_by": {
@@ -1055,20 +1026,15 @@ async def list_documents(x_sat_token: Optional[str] = Header(None)):
             "total_pages":  pages,
             "chunks":       chunks,
             "uploaded_at":  uploaded_at,
-            "allowed_sats": allowed or ""
+            "allowed_sats": allowed or "",
         })
     return {"total": len(docs), "documents": docs}
 
 
 @app.delete("/documents/{doc_id}", summary="Delete Document (Admin Only)", tags=["Management"])
-async def delete_document(
-    doc_id:      str = Path(..., description="Document ID to delete."),
-    x_sat_token: Optional[str] = Header(None),
-):
+async def delete_document(doc_id: str = Path(...), x_sat_token: Optional[str] = Header(None)):
     require_admin(x_sat_token)
-    row = db_fetchone(
-        "SELECT filename, file_format, source_type FROM documents_registry WHERE doc_id=?", (doc_id,)
-    )
+    row = db_fetchone("SELECT filename, file_format, source_type FROM documents_registry WHERE doc_id=?", (doc_id,))
     if not row:
         raise HTTPException(404, f"Document '{doc_id}' not found.")
     try:
@@ -1076,49 +1042,21 @@ async def delete_document(
         return {"message": f"'{row[0]}' has been permanently deleted.", "document_id": doc_id}
     except Exception as e:
         raise HTTPException(500, f"Deletion failed: {e}")
-    
-    
-@app.delete("/users/delete/{emp_id}", summary="Delete Employee (Admin Only)", tags=["Admin"])
-async def delete_user(
-    emp_id:      str,
-    x_sat_token: Optional[str] = Header(None)):
-    require_admin(x_sat_token)
-    
-    # Check if trying to delete admin
-    if emp_id.upper().startswith("EMP-ADMIN"):
-        raise HTTPException(403, "Super Admin cannot be deleted.")
-        
-    row = db_fetchone("SELECT user_id FROM users WHERE emp_id=?", (emp_id,))
-    if not row:
-        raise HTTPException(404, f"Employee '{emp_id}' not found in database.")
-    
-    # Permanently delete user
-    db_execute("DELETE FROM users WHERE emp_id=?", (emp_id,))
-    return {"message": f"Employee {emp_id} has been permanently removed from the system."}
 
 
-
-
-@app.patch("/documents/{doc_id}/access", summary="Update Document Employee Access (Admin Only)", tags=["Management"])
+@app.patch("/documents/{doc_id}/access", summary="Update Document ACL (Admin Only)", tags=["Management"])
 async def update_document_access(
-    doc_id:                str = Path(..., description="Document ID."),
-    allowed_employee_sats: str = Form(..., description="New comma-separated SAT tokens with access. Replaces existing list."),
+    doc_id:                str = Path(...),
+    allowed_employee_sats: str = Form(...),
     x_sat_token:           Optional[str] = Header(None),
 ):
     require_admin(x_sat_token)
     row = db_fetchone("SELECT filename FROM documents_registry WHERE doc_id=?", (doc_id,))
     if not row:
         raise HTTPException(404, f"Document '{doc_id}' not found.")
-    db_execute(
-        "UPDATE documents_registry SET allowed_employees=? WHERE doc_id=?",
-        (allowed_employee_sats, doc_id)
-    )
+    db_execute("UPDATE documents_registry SET allowed_employees=? WHERE doc_id=?", (allowed_employee_sats, doc_id))
     _clear_cache_internal()
-    return {
-        "message":  f"Access list for '{row[0]}' updated.",
-        "doc_id":   doc_id,
-        "new_access": allowed_employee_sats,
-    }
+    return {"message": f"Access list for '{row[0]}' updated.", "doc_id": doc_id, "new_access": allowed_employee_sats}
 
 
 @app.delete("/cache", summary="Clear Semantic Cache (Admin Only)", tags=["System"])
@@ -1129,29 +1067,29 @@ async def clear_cache(x_sat_token: Optional[str] = Header(None)):
 
 
 @app.get("/audit", summary="Audit Log (Admin Only)", tags=["Admin"])
-async def get_audit_log(
-    limit:       int = 100,
-    x_sat_token: Optional[str] = Header(None),
-):
+async def get_audit_log(limit: int = 100, x_sat_token: Optional[str] = Header(None)):
     require_admin(x_sat_token)
     rows = db_fetchall(
         "SELECT audit_id, emp_id, full_name, role, department, question, answer_summary, "
         "sources_used, timestamp, access_denied "
         "FROM query_audit ORDER BY timestamp DESC LIMIT ?",
-        (limit,)
+        (limit,),
     )
-    entries = []
-    for r in rows:
-        entries.append({
-            "audit_id":       r[0],
-            "emp_id":         r[1],
-            "employee_name":  r[2],
-            "role":           r[3],
-            "department":     r[4],
-            "question":       r[5],
-            "answer_summary": r[6],
-            "sources_used":   r[7],
-            "timestamp":      r[8],
-            "access_denied":  bool(r[9]),
-        })
-    return {"total": len(entries), "audit_log": entries}
+    return {
+        "total": len(rows),
+        "audit_log": [
+            {
+                "audit_id":       r[0],
+                "emp_id":         r[1],
+                "employee_name":  r[2],
+                "role":           r[3],
+                "department":     r[4],
+                "question":       r[5],
+                "answer_summary": r[6],
+                "sources_used":   r[7],
+                "timestamp":      r[8],
+                "access_denied":  bool(r[9]),
+            }
+            for r in rows
+        ],
+    }
