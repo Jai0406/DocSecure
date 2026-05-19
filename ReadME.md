@@ -1,204 +1,147 @@
-# OmniDoc-AI ⌘
-### An Enterprise-Ready, Fully Local Document Intelligence & RAG Engine
+# AegisMind AI ⌘
+### Enterprise-Ready Document Intelligence Engine & Secure Multi-Silo RAG Pipeline
 
-OmniDoc-AI is a privacy-first, hardware-optimized Retrieval-Augmented Generation (RAG) engine. It seamlessly ingests **PDF and DOCX documents**, utilizes a high-precision Parent-Child retrieval strategy, and delivers fast, grounded answers via a sleek futuristic dashboard. Powered entirely by **Open-Source-LLM's and (FAISS + ChromaDB)**, it ensures your data never leaves your machine—no cloud APIs, no data leaks, absolute privacy.
+AegisMind AI is a production-grade, hardware-optimized Retrieval-Augmented Generation (RAG) architecture engineered for secure enterprise environments. Operating entirely via local compute, it implements a decoupled microservices design—utilizing a high-performance FastAPI backend matched with an analytics-driven system telemetry interface.
 
----
-
-## 🚀 Key Features
-
-- **Fully Local Stack** — Powered by local embeddings (`BAAI/bge-small-en-v1.5`) and local LLMs (Phi-3.5 via Ollama). Your data never leaves your machine.
-- **Ultra-Fast Semantic Cache** — FAISS caches previous answers. Queries with >85% semantic similarity bypass the LLM entirely and respond in **milliseconds**.
-- **RAM-Safe Streaming** — Large PDFs are streamed to disk in chunks, capping RAM usage at ~10MB regardless of file size.
-- **Smart Context Squeeze** — FlashRank reranks retrieved chunks, then extracts a precise ±300 character window from the parent page — giving the LLM focused context without bloating the context window.
-- **SSD-Friendly Design** — FAISS disk writes are grouped to app lifespan events (startup/shutdown) to prevent unnecessary SSD wear from per-query writes.
-- **Futuristic Nexus-style Dashboard** — A sleek, premium Streamlit interface for seamless document interaction.
-
-- **Sidebar Telemetry** — Real-time health monitoring of all backend engines (Embedder, Reranker, LLM, DB) directly in the UI.
-
-- **Multi-Format Vectorization** — Native support for both PDF and DOCX, stored in isolated vector collections to prevent data collision.
-
-- **Thread-Safe Reliability** — SQLite with custom locking mechanism for safe concurrent operations and atomic FAISS cache synchronization.
----
-
-## ⚙️ How It Works
-
-### Ingestion (`POST /upload`)
-1. PDF is uploaded and temporarily saved via RAM-safe streaming.
-2. LangChain extracts text and splits it into 400-character **child chunks**.
-3. Full page text is stored in **SQLite** (Parent Store).
-4. Child chunks are vectorized and stored in **ChromaDB** (Vector Store).
-
-### Querying (`POST /query`)
-```
-Question
-   │
-   ▼
-[Layer 1] FAISS Semantic Cache ──── HIT ──▶ Return cached answer instantly ⚡
-   │
-  MISS
-   │
-   ▼
-[Layer 2] ChromaDB → Top 15 relevant chunks (Broad Net)
-   │
-   ▼
-[Layer 3] FlashRank → Filters down to Top 3 (Strict Teacher)
-   │
-   ▼
-[Layer 4] SQLite → Fetches expanded parent page window (Smart Context Squeeze)
-   │
-   ▼
-[Layer 5] Phi-3.5 → Generates answer → Cached in FAISS for next time
-```
+By eliminating all third-party cloud API dependencies, AegisMind AI guarantees absolute data privacy while maintaining low-latency execution through sub-millisecond pre-auth semantic caching, multi-format vector routing, and cross-encoder reranking.
 
 ---
 
-## 🛠️ Tech Stack
+## ⚖️ Legal & Proprietary Status
+**AegisMind AI is the exclusive proprietary property of YesMaa.**
 
-| Component | Technology |
-|---|---|
-| API Framework | FastAPI + Uvicorn |
-| Parent Text Store | SQLite |
-| Vector Store | ChromaDB |
-| Semantic Cache | FAISS (CPU) |
-| Embeddings | FastEmbed (`BAAI/bge-small-en-v1.5`) |
-| LLM Engine | ChatOllama (Phi-3.5) |
-| Reranker | FlashRank |
+* **Architect & Lead Developer:** Jai Verma
+* **License State:** **ALL RIGHTS RESERVED (PROPRIETARY).** No open-source distribution, replication, or modification rights are granted.
+* **Purpose:** This repository serves strictly as an architectural specification and engineering portfolio showcase. For corporate inquiries, technical walkthroughs, or licensing requests, please contact the developer via formal professional channels.
 
 ---
 
-## 💻 Installation & Setup
+## 🛡️ Core Security & Governance Features
 
-### Prerequisites
-- Python 3.9+ installed
-- [Ollama](https://ollama.com) installed and running locally
-- Pull the required model:
+The system implements a rigorous enterprise governance model directly within the pipeline layer:
 
-```bash
-ollama run phi3.5
-```
+- **Zero-Trust IAM Framework** — Implements automated, token-based validation passed via custom request headers (`X-Sat-Token`) to authenticate sessions securely without persistent sessions.
+- **Role-Based Access Control (RBAC)** — Enforces strict role differentiation. `Admin` identities retain full system orchestration rights (user onboarding, document decommissioning, cache purging), while `Employee` contexts are securely sandboxed.
+- **Granular Document-Level ACLs** — Access Control Lists are bound to the document metadata registry. Employees can query only the specific vector spaces and documents they have been explicitly authorized to view by an administrator.
+- **Query Interception & Compliance Guardrails** — Automated text-matching layers intercept unauthorized queries mapping to restricted organizational domains (e.g., payroll, termination, layoffs, legal disputes), preventing data exposure.
+- **Live Compliance Auditing** — Every network transaction writes directly to an append-only, thread-safe SQLite auditing ledger (`query_audit`) capturing exact employee telemetry, query text, accessed source footprints, and security-blocked events.
 
-### Quick Start
+---
 
-**1. Clone the repository**
+## ⚙️ Core Architecture & Pipeline Execution
 
-```bash
-git clone https://github.com/Jai0406/OmniDoc-AI.git
-cd OmniDoc-AI
-```
+### Multi-Silo Data Ingestion (`POST /upload`)
+1. **Memory-Mapped Ingestion:** Large payloads (PDF, DOCX, CSV, JSON) are streamed directly to storage targets via disk-chunking, capping temporary RAM footprint at ~10MB regardless of massive file sizes.
+2. **Byte & Semantic Deduplication:** Dual-stage validation checks incoming data against a standard SHA-256 byte hash and a semantic text hash (computed via sorted token sets). Overlapping versions trigger automated in-place versioning and replacements.
+3. **Isolated Vector Embeddings:** Extracted chunks are vectorized using local embeddings and routed dynamically into **5 distinct ChromaDB collections** (PDF, DOCX, CSV, System Logs, Reports) to completely eliminate cross-format vector contamination.
 
-**2. Create a virtual environment**
+### Multi-Layer Query Processing (`POST /query`)
 
-Windows:
-```cmd
-python -m venv myvenv
-myvenv\Scripts\activate
-```
-
-Mac/Linux:
-```bash
-python3 -m venv myvenv
-source myvenv/bin/activate
-```
-
-**3. Install dependencies**
-
-```bash
-pip install -r requirements.txt
-```
-
-**4. Launch the OmniDoc Engine**
-
-```bash
-python run.py
-```
-
-**5. Access the Platform**
-
-```
-http://localhost:8000/docs
-```
-```
-http://localhost:8501
+```text
+                        User Query Input (with Header SAT Validation)
+                                              │
+                                              ▼
+     [Layer 1: Semantic Cache] ──▶ Local FAISS L2 Index Search (Distance < 0.15)
+                                              │
+                             ┌────────────────┴────────────────┐
+                          (HIT)                             (MISS)
+                             │                                 │
+                 ACL Source Re-Verification                    ▼
+                             │                  [Layer 2: Intent-Based Router]
+                             ▼                  (Parses keywords & targets specific DB silo)
+                 Instant ⚡ Return (<1s)                        │
+                                                               ▼
+                                                 [Layer 3: Vector Similarity Search]
+                                                 (Retrieves top 16 candidate chunks)
+                                                               │
+                                                               ▼
+                                                 [Layer 4: Cross-Encoder Reranking]
+                                                 (FlashRank filters space down to top 4)
+                                                               │
+                                                               ▼
+                                                 [Layer 5: Context Window Expansion]
+                                                 (SQLite maps child chunks to parent text)
+                                                               │
+                                                               ▼
+                                                 [Layer 6: Local LLM Generation]
+                                                 (Phi-3.5 Local Synthesis & Audit Log)
 ```
 
 ---
 
-## 📂 Project Structure
+## 🛠️ Production Tech Stack
 
-```
-OmniDoc-AI/
-│
-├── run.py                # System Orchestrator (Launches Backend & UI together)
-├── app.py                # Futuristic Streamlit Dashboard (Frontend)
-├── main.py               # Core FastAPI Engine (RAG Pipeline & API)
-├── requirements.txt      # Python dependencies
-│
-├── document_store.db     # SQLite — Thread-safe Document Registry & Parent Store
-├── chroma_db/            # ChromaDB — Isolated PDF/DOCX child vector chunks
-├── faiss_cache.index     # FAISS — Semantic Memory Index
-└── cache_texts.pkl       # Pickled Cache — Linked search results
-```
-
----
-
-## 🎛️ Customization
-
-OmniDoc-AI is fully modular. Swap components in `main.py` to match your hardware.
-
-### LLM Engine (via Ollama)
-
-| Hardware Tier | Recommended Model |
-|---|---|
-| Low-End (Default) | `phi3.5` or `qwen2.5:0.5b` |
-| Mid-Range | `llama3.2:3b` or `gemma2:2b` |
-| High-End | `llama3.1:8b` or `mistral` |
-
-### Embeddings
-
-| Option | Model | Notes |
+| Operational Domain | Underlying Technology | Integration Framework |
 |---|---|---|
-| Default | `BAAI/bge-small-en-v1.5` (FastEmbed) | Optimized for fast CPU execution |
-| Alternative | `nomic-embed-text` (OllamaEmbeddings) | Keeps entire pipeline under Ollama |
-
-### Reranker
-
-| Option | Notes |
-|---|---|
-| Default | `FlashRank` — ultra-lightweight, CPU-optimized |
-| Alternative | `ms-marco-MiniLM-L-6-v2` via FlashRank for better precision |
-| GPU Option | `CrossEncoder` from `sentence-transformers` |
+| **API Framework** | FastAPI + Uvicorn Core | High-concurrency asynchronous network layer |
+| **System Orchestrator** | Thread-Safe Multi-Worker Wrapper | Decoupled cross-process execution driver |
+| **Relational / Audit Store** | SQLite3 Engine | Thread-locked relational persistence system |
+| **Vector Indexing Silos** | ChromaDB Collection Array | Multi-format isolated semantic storage |
+| **Sub-Millisecond Cache** | FAISS (FlatL2 CPU Index) | Pre-auth sub-millisecond response layer |
+| **Localized Embedding Core** | FastEmbed (`BAAI/bge-small-en-v1.5`) | Thread-optimized local feature extractor |
+| **High-Precision Reranker** | FlashRank Engine | Ultra-lightweight cross-encoder ranker |
+| **Deterministic LLM Engine** | ChatOllama (Phi-3.5 Core Node) | Constrained local synthesis transformer |
 
 ---
 
-## 📡 API Endpoints
+## 📂 System Project Topology
 
-| Method | Endpoint | Description |
-|---|---|---|
-| `GET` | `/` | Health check — returns engine status and cache count |
-| `POST` | `/upload` | Upload and index a PDF document |
-| `POST` | `/query` | Ask a question (optionally filter by `doc_id`) |
-| `GET` | `/documents` | List all uploaded documents |
-| `DELETE` | `/documents/{doc_id}` | Permanently delete a document and all its vectors |
-| `DELETE` | `/cache` | Manually clears the FAISS Semantic Cache (Memory Matrix) |
-
----
-
-
-Leave `doc_id` empty to search across all uploaded documents.
-
----
-
-## ⚡ Performance Notes
-
-- First query on a new question: ~1.5–3 min (local CPU inference)
-- Repeated / similar questions: **<1 second** (FAISS cache hit)
-- RAM usage: ~75–80% on 16GB systems during inference
-- Tested on: Intel i5, 16GB RAM, Windows 11
-- Selecting a specific "Target Node" (doc_id) reduces search latency by ~40% by bypassing global collection scans.
-- run.py health-polling ensures 100% engine readiness before UI launch, preventing "Engine Offline" race conditions.
-- Dual-collection architecture (PDF/DOCX) ensures zero cross-format interference and maintains retrieval precision as the DB grows.
+```text
+AegisMind AI/
+│
+├── run.py                 # System Orchestrator (Launches FastAPI Backend & Streamlit UI)
+├── app.py                 # Streamlit System Dashboard & Telemetry Analytics UI
+├── main.py                # Core FastAPI Engine, RAG Pipeline & Security Governance Layer
+├── requirements.txt       # Hardened system dependencies
+│
+├── document_store.db      # SQLite3 File — Audit Logs & Structural Parent-Text Registry
+├── chroma_db/             # ChromaDB Data — Multi-collection isolated vector spaces
+├── faiss_cache.index      # FAISS Matrix — High-speed semantic cache index
+└── cache_texts.pkl        # Pickle Interface — Pre-validated response data reference array
+```
 
 ---
 
-*Developed by [@Jai0406](https://github.com/Jai0406)*
+## 📡 API Integration Specification
+
+AegisMind AI operates via a fully documented RESTful API layer. Every restricted interaction requires an active `X-Sat-Token` injected into the network request context.
+
+| HTTP Method | Route Endpoint | Target Consumer Scope | Functional Execution |
+|---|---|---|---|
+| `GET` | `/health` | System Monitors | Pulls real-time engine health, collection counts, and thread allocation maps. |
+| `GET` | `/me` | Identity Layer | Extracts user identity, operational metadata, and active role scope from token. |
+| `POST` | `/users/create` | Admin Only | Onboards employees via strict regex filters and generates a unique secure SAT. |
+| `GET` | `/users/list` | Admin Only | Pulls full registry data from directory store for corporate directory tracking. |
+| `DELETE` | `/users/delete/{id}` | Admin Only | Decommissions access, wiping employee references from all active document ACLs. |
+| `POST` | `/upload` | Admin Only | Streams multi-format payloads, enforces deduplication, and maps access matrices. |
+| `POST` | `/query` | Authenticated | Executes deep semantic query traversal across cache, routed vector DB, and reranker. |
+| `GET` | `/documents` | Authenticated | Pulls system inventory filtering for records explicitly matching user access. |
+| `PATCH` | `/documents/{id}/access` | Admin Only | Updates real-time ACL matrix configuration settings for a given target file. |
+| `DELETE` | `/cache` | Admin Only | Purges FAISS indexing layers to invalidate active cache memories on demand. |
+| `GET` | `/audit` | Admin Only | Pulls chronologically tracked event trails from compliance ledger. |
+
+---
+
+## ⚡ Architectural Performance Profile & Hardware Tuning
+
+- **On-Device Inference Optimization:** Running entirely on-device with zero cloud dependencies to ensure data privacy, raw pipeline inference execution on local CPU completes in 1.5–3 minutes under standard execution configurations. However, performance can be heavily accelerated by setting the `AEGISMIND_THREADS` environment variable to match the exact physical performance cores of the system, optimizing execution threading via Ollama without CPU thrashing.
+- **Sub-Second Semantic Reuse:** Repeated or semantically equivalent questions (FAISS L2 boundary < 0.15) completely bypass the LLM processing chain, serving secure cached answers in <1 second.
+- **Context Footprint Optimization:** By utilizing targeted multi-silo collection routing and precise parent-window text slicing rather than passing bloated document segments, global vector scanning overhead is reduced by roughly ~40%, drastically conserving local compute cycles.
+- **Hardware Lifecycle Safeguards:** Disk serialization transactions for the FAISS cache index are bound strictly to application shutdown lifecycles, eliminating continuous per-query I/O writes and preventing premature SSD degradation.
+
+---
+
+## 🤝 Enterprise Access & Collaboration
+
+Because AegisMind AI is a proprietary intellectual property built for enterprise compliance, the core implementation source code (`main.py`, `app.py`, vectors, and database configurations) is maintained within a secure, audited private repository.
+
+**How to Request Access for Evaluation:**
+
+If you are a technical recruiter, engineering lead, or prospective enterprise partner wishing to evaluate the source code, inspect the underlying database schemas, or discuss commercial integration:
+
+- **Submit a Formal Request:** Please reach out through professional channels (LinkedIn/Email) stating your organization and purpose.
+- **Repository Invitation:** Upon verification, your GitHub identity will be provisioned with temporary/permanent read-access as an authorized collaborator to the private production repository here: [Secure Private Repository Link]
+- **Enterprise Inquiries:** For custom enterprise feature development or localized RAG deployment strategies, please submit a formal business brief.
+
+
+### Engineered and Developed by Jai Verma
