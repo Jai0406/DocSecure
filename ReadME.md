@@ -1,147 +1,838 @@
-# AegisMind AI ⌘
-### Enterprise-Ready Document Intelligence Engine & Secure Multi-Silo RAG Pipeline
+# DocSecure
 
-AegisMind AI is a production-grade, hardware-optimized Retrieval-Augmented Generation (RAG) architecture engineered for secure enterprise environments. Operating entirely via local compute, it implements a decoupled microservices design—utilizing a high-performance FastAPI backend matched with an analytics-driven system telemetry interface.
+**Security. Intelligence. Trust.**
 
-By eliminating all third-party cloud API dependencies, AegisMind AI guarantees absolute data privacy while maintaining low-latency execution through sub-millisecond pre-auth semantic caching, multi-format vector routing, and cross-encoder reranking.
+DocSecure is a zero-trust enterprise document intelligence platform. It lets an organisation upload internal documents (PDF, DOCX, CSV, JSON), index them into a vector store, and let employees ask natural-language questions against **only the documents they are authorised to see**. Every answer is grounded in retrieved context, cited with its source files and page numbers, scored for confidence, and recorded in an audit trail.
 
----
+The system is a single FastAPI application that also serves a vanilla JavaScript single-page frontend. It combines a multi-stage RAG pipeline (embeddings, reranking, NLP-based context pruning), a semantic cache, a multi-provider LLM cascade (Groq → Gemini → OpenRouter → local Ollama), and an access-control layer that can force sensitive documents to be answered by a local model so their content never leaves the host.
 
-## ⚖️ Legal & Proprietary Status
-**AegisMind AI is the exclusive proprietary property of YesMaa.**
-
-* **Architect & Lead Developer:** Jai Verma
-* **License State:** **ALL RIGHTS RESERVED (PROPRIETARY).** No open-source distribution, replication, or modification rights are granted.
-* **Purpose:** This repository serves strictly as an architectural specification and engineering portfolio showcase. For corporate inquiries, technical walkthroughs, or licensing requests, please contact the developer via formal professional channels.
+> **Version:** 1.0 &nbsp;|&nbsp; **Backend:** FastAPI (Python) &nbsp;|&nbsp; **Frontend:** Vanilla JS SPA &nbsp;|&nbsp; **Default port:** 8000
 
 ---
 
-## 🛡️ Core Security & Governance Features
+## Table of Contents
 
-The system implements a rigorous enterprise governance model directly within the pipeline layer:
-
-- **Zero-Trust IAM Framework** — Implements automated, token-based validation passed via custom request headers (`X-Sat-Token`) to authenticate sessions securely without persistent sessions.
-- **Role-Based Access Control (RBAC)** — Enforces strict role differentiation. `Admin` identities retain full system orchestration rights (user onboarding, document decommissioning, cache purging), while `Employee` contexts are securely sandboxed.
-- **Granular Document-Level ACLs** — Access Control Lists are bound to the document metadata registry. Employees can query only the specific vector spaces and documents they have been explicitly authorized to view by an administrator.
-- **Query Interception & Compliance Guardrails** — Automated text-matching layers intercept unauthorized queries mapping to restricted organizational domains (e.g., payroll, termination, layoffs, legal disputes), preventing data exposure.
-- **Live Compliance Auditing** — Every network transaction writes directly to an append-only, thread-safe SQLite auditing ledger (`query_audit`) capturing exact employee telemetry, query text, accessed source footprints, and security-blocked events.
+1. [Key Features](#1-key-features)
+2. [System Architecture](#2-system-architecture)
+3. [Technology Stack](#3-technology-stack)
+4. [Project Structure](#4-project-structure)
+5. [How It Works](#5-how-it-works)
+   - [5.1 Ingestion Pipeline](#51-ingestion-pipeline)
+   - [5.2 Deduplication and Version Replacement](#52-deduplication-and-version-replacement)
+   - [5.3 Query Pipeline](#53-query-pipeline)
+   - [5.4 Semantic Cache](#54-semantic-cache)
+   - [5.5 Context Pruning and Token Accounting](#55-context-pruning-and-token-accounting)
+   - [5.6 LLM Cascade and Sovereign Mode](#56-llm-cascade-and-sovereign-mode)
+   - [5.7 Confidence Scoring](#57-confidence-scoring)
+6. [Security Model](#6-security-model)
+7. [Data Model](#7-data-model)
+8. [Configuration](#8-configuration)
+9. [Installation and Setup](#9-installation-and-setup)
+10. [Running the Application](#10-running-the-application)
+11. [Frontend Guide](#11-frontend-guide)
+12. [API Reference](#12-api-reference)
+13. [Admin Analytics](#13-admin-analytics)
+14. [Operational Notes](#14-operational-notes)
+15. [Known Limitations and Hardening Recommendations](#15-known-limitations-and-hardening-recommendations)
+16. [Troubleshooting](#16-troubleshooting)
+17. [License](#17-license)
 
 ---
 
-## ⚙️ Core Architecture & Pipeline Execution
+## 1. Key Features
 
-### Multi-Silo Data Ingestion (`POST /upload`)
-1. **Memory-Mapped Ingestion:** Large payloads (PDF, DOCX, CSV, JSON) are streamed directly to storage targets via disk-chunking, capping temporary RAM footprint at ~10MB regardless of massive file sizes.
-2. **Byte & Semantic Deduplication:** Dual-stage validation checks incoming data against a standard SHA-256 byte hash and a semantic text hash (computed via sorted token sets). Overlapping versions trigger automated in-place versioning and replacements.
-3. **Isolated Vector Embeddings:** Extracted chunks are vectorized using local embeddings and routed dynamically into **5 distinct ChromaDB collections** (PDF, DOCX, CSV, System Logs, Reports) to completely eliminate cross-format vector contamination.
+### Document Intelligence
+- **Multi-format ingestion:** PDF (PyMuPDF), DOCX (python-docx, including tables), CSV and JSON.
+- **Parent–child chunking:** small 400-character child chunks are embedded for precise retrieval, while the full parent page is fetched for answer context.
+- **Source-type routing:** questions are automatically routed to one of four ChromaDB collections (documents, CSV data, JSON logs, reports) based on keywords.
+- **Cross-encoder reranking:** FlashRank reorders retrieved chunks; entity matches receive an additional score boost.
+- **Cited answers:** each response lists source files, page numbers, sensitivity labels and chunk references.
+- **Confidence scoring:** every answer carries a `high` / `medium` / `low` confidence label.
 
-### Multi-Layer Query Processing (`POST /query`)
+### Efficiency
+- **Semantic cache (FAISS):** near-duplicate questions are answered instantly without calling an LLM, with per-user ACL re-validation on every hit.
+- **NLP context pruning (spaCy):** extractive compression keeps high-signal sentences and their neighbours, reducing tokens sent to the LLM.
+- **Adaptive retrieval budget:** specific, high-confidence questions use fewer pages; broad questions (lists, comparisons, summaries) use more.
+- **Token savings telemetry:** cache savings, pruning savings and LLM tokens are recorded per query and visualised for administrators.
 
-```text
-                        User Query Input (with Header SAT Validation)
-                                              │
-                                              ▼
-     [Layer 1: Semantic Cache] ──▶ Local FAISS L2 Index Search (Distance < 0.15)
-                                              │
-                             ┌────────────────┴────────────────┐
-                          (HIT)                             (MISS)
-                             │                                 │
-                 ACL Source Re-Verification                    ▼
-                             │                  [Layer 2: Intent-Based Router]
-                             ▼                  (Parses keywords & targets specific DB silo)
-                 Instant ⚡ Return (<1s)                        │
-                                                               ▼
-                                                 [Layer 3: Vector Similarity Search]
-                                                 (Retrieves top 16 candidate chunks)
-                                                               │
-                                                               ▼
-                                                 [Layer 4: Cross-Encoder Reranking]
-                                                 (FlashRank filters space down to top 4)
-                                                               │
-                                                               ▼
-                                                 [Layer 5: Context Window Expansion]
-                                                 (SQLite maps child chunks to parent text)
-                                                               │
-                                                               ▼
-                                                 [Layer 6: Local LLM Generation]
-                                                 (Phi-3.5 Local Synthesis & Audit Log)
+### Security and Governance
+- **Secure Access Token (SAT) authentication** with role-based access (`admin`, `employee`).
+- **Per-document ACLs** by department and by individual employee token.
+- **Three sensitivity levels:** `general`, `confidential`, `restricted`.
+- **Sovereign lock:** any answer that draws on a `restricted` document is generated by the local Ollama model only.
+- **Query guardrail:** employees are blocked from queries containing restricted keywords (salary, lawsuit, password, etc.).
+- **Automatic PII scan** on upload (email, phone/ID patterns, and spaCy PERSON/ORG/MONEY entities).
+- **Full audit trail** with blocked-attempt tracking and CSV export (IST timestamps).
+
+### Document Lifecycle
+- **Exact-duplicate rejection** via SHA-256 file hash.
+- **Content-level duplicate rejection** via normalised word-set hash and Jaccard similarity, including cross-format detection (PDF ↔ DOCX).
+- **Automatic version replacement:** a sufficiently overlapping upload of the same format replaces the older version and inherits its access list.
+- **Background ingestion** with live progress steps and status polling.
+
+### Administration
+- Employee provisioning, editing, token reset and revocation.
+- Document registry with rename (extension-locked), edit access, properties and delete.
+- Analytics dashboard with query volume (daily, weekly, monthly, custom range), document mix, department usage, storage usage and token overhead.
+
+### User Experience
+- Hash-routed single-page application with sidebar, breadcrumbs and keyboard shortcuts.
+- Chat history with search, persisted per employee in the browser.
+- Background-safe queries: a user may navigate away while an answer is generated and is notified when it is ready.
+- Cloud / Local model toggle with a remembered preference.
+
+---
+
+## 2. System Architecture
+
+```mermaid
+flowchart LR
+    subgraph Client["Browser (Vanilla JS SPA)"]
+        UI["Ask AI / Files / Profile / Admin"]
+    end
+
+    subgraph API["FastAPI Application (main.py)"]
+        AUTH["SAT Auth + RBAC"]
+        ING["Ingestion (background task)"]
+        QRY["Query Pipeline"]
+        CACHE["FAISS Semantic Cache"]
+    end
+
+    subgraph Stores["Persistence (storage/)"]
+        SQL[("SQLite (WAL)\nusers, registry, parent pages, audit")]
+        CHR[("ChromaDB\n4 collections")]
+        FAI[("FAISS index + pickle")]
+    end
+
+    subgraph LLM["LLM Layer (config.py)"]
+        G["Groq"] --> GM["Gemini"] --> OR["OpenRouter"]
+        OL["Local Ollama"]
+    end
+
+    UI -- "X-Sat-Token" --> AUTH
+    AUTH --> ING
+    AUTH --> QRY
+    QRY --> CACHE
+    CACHE --- FAI
+    ING --> SQL
+    ING --> CHR
+    QRY --> CHR
+    QRY --> SQL
+    QRY --> LLM
+    OR -. "fallback" .-> OL
+```
+
+### Query lifecycle (summary)
+
+```mermaid
+sequenceDiagram
+    participant U as User
+    participant A as /query
+    participant C as FAISS Cache
+    participant V as ChromaDB
+    participant R as FlashRank
+    participant L as LLM Cascade
+
+    U->>A: question (+ optional doc_id, mode)
+    A->>A: Authenticate, keyword guardrail
+    A->>C: Embed question, nearest-neighbour search
+    alt Cache hit and ACL still valid
+        C-->>U: Cached answer (100% tokens saved)
+    else Cache miss
+        A->>V: Similarity search (ACL-filtered)
+        V-->>A: Candidate child chunks
+        A->>R: Rerank + entity boost
+        A->>A: Fetch parent pages, prune context
+        A->>L: Generate (cloud cascade or local)
+        L-->>A: Answer + engine used
+        A->>C: Store response
+        A-->>U: Answer, sources, confidence, trace
+    end
 ```
 
 ---
 
-## 🛠️ Production Tech Stack
+## 3. Technology Stack
 
-| Operational Domain | Underlying Technology | Integration Framework |
+| Layer | Technology | Purpose |
 |---|---|---|
-| **API Framework** | FastAPI + Uvicorn Core | High-concurrency asynchronous network layer |
-| **System Orchestrator** | Thread-Safe Multi-Worker Wrapper | Decoupled cross-process execution driver |
-| **Relational / Audit Store** | SQLite3 Engine | Thread-locked relational persistence system |
-| **Vector Indexing Silos** | ChromaDB Collection Array | Multi-format isolated semantic storage |
-| **Sub-Millisecond Cache** | FAISS (FlatL2 CPU Index) | Pre-auth sub-millisecond response layer |
-| **Localized Embedding Core** | FastEmbed (`BAAI/bge-small-en-v1.5`) | Thread-optimized local feature extractor |
-| **High-Precision Reranker** | FlashRank Engine | Ultra-lightweight cross-encoder ranker |
-| **Deterministic LLM Engine** | ChatOllama (Phi-3.5 Core Node) | Constrained local synthesis transformer |
+| Web framework | FastAPI, Uvicorn | REST API, static file serving, background tasks |
+| Validation | Pydantic | Request schemas |
+| Relational store | SQLite (WAL mode) | Users, document registry, parent pages, audit log |
+| Vector store | ChromaDB via `langchain-chroma` | Four persistent collections of child chunks |
+| Embeddings | FastEmbed, `BAAI/bge-small-en-v1.5` (384-dim) | Chunk and query embeddings |
+| Reranker | FlashRank | Cross-encoder reranking of retrieved chunks |
+| Semantic cache | FAISS (`IndexFlatL2`) | Question-level answer cache |
+| NLP | spaCy `en_core_web_sm` | Sentence segmentation, entity extraction, PII scan |
+| PDF parsing | PyMuPDF | Text extraction, scanned-PDF detection |
+| DOCX parsing | python-docx | Paragraph and table extraction |
+| Chunking | `langchain-text-splitters` | `RecursiveCharacterTextSplitter` |
+| Cloud LLMs | Groq, Google Gemini, OpenRouter (via `httpx`) | Tiered cloud generation |
+| Local LLM | Ollama via `langchain-ollama` | Sovereign / fallback generation |
+| Configuration | `python-dotenv` | Environment variable loading |
+| Frontend | HTML, CSS, vanilla JavaScript | Single-page application |
+| Charts | Chart.js | Admin analytics visualisations |
+| Date picker | Flatpickr | Custom date range and date of joining |
+
+> The frontend entry file `templates/index.html` was not part of the reviewed source set. Chart.js and Flatpickr are referenced by `charts.js`, `admin.js` and `style.css`; confirm how they are loaded (CDN or local) in your `index.html`.
 
 ---
 
-## 📂 System Project Topology
+## 4. Project Structure
 
-```text
-AegisMind AI/
+```
+docsecure/
+├── main.py                 # FastAPI app: ingestion, query pipeline, REST endpoints
+├── config.py               # Constants, thresholds, model lists, guardrails, LLM cascade
+├── database.py             # SQLite connection, schema/migrations, auth, ACL helpers, audit
+├── requirements.txt        # Python dependencies
+├── .env                    # Secrets and runtime options (not committed)
 │
-├── run.py                 # System Orchestrator (Launches FastAPI Backend & Streamlit UI)
-├── app.py                 # Streamlit System Dashboard & Telemetry Analytics UI
-├── main.py                # Core FastAPI Engine, RAG Pipeline & Security Governance Layer
-├── requirements.txt       # Hardened system dependencies
+├── templates/
+│   └── index.html          # SPA shell (served at "/")
 │
-├── document_store.db      # SQLite3 File — Audit Logs & Structural Parent-Text Registry
-├── chroma_db/             # ChromaDB Data — Multi-collection isolated vector spaces
-├── faiss_cache.index      # FAISS Matrix — High-speed semantic cache index
-└── cache_texts.pkl        # Pickle Interface — Pre-validated response data reference array
+├── static/                 # Served at /static
+│   ├── style.css           # Dark theme, layout and component styles
+│   ├── core.js             # Shared state, helpers, apiFetch, drawers, dialogs, pagination
+│   ├── charts.js           # window.DocSecureCharts (Chart.js renderers)
+│   ├── vault.js            # Files page (#/vault) and Profile page (#/profile)
+│   ├── ai.js               # Ask AI page (#/ask): chat, history, composer menus
+│   ├── admin.js            # Admin pages: overview, registry, users, audit, uploads
+│   └── app.js              # Boot, login, router, breadcrumbs, global listeners
+│
+└── storage/                # Created automatically on first run
+    ├── docsecure.db        # SQLite database
+    ├── chroma_db/          # ChromaDB persistence
+    ├── faiss_cache.index   # FAISS semantic cache index
+    └── cache_texts.pkl     # Cached responses keyed by FAISS row
+```
+
+**Script load order.** `core.js` must load first (it defines `$`, `apiFetch`, shared state), `app.js` must load last (it runs the entry point and depends on functions from every other file). `charts.js`, `vault.js`, `ai.js` and `admin.js` sit in between. Chart.js and Flatpickr must be available before `charts.js` and `admin.js` are used.
+
+---
+
+## 5. How It Works
+
+### 5.1 Ingestion Pipeline
+
+Uploads are admin-only (`POST /upload`). The file is written to a temporary path and processed by a FastAPI background task, while the client polls `GET /upload/status/{job_id}`.
+
+| Step | Status message | Action |
+|---|---|---|
+| 1 | Verifying file integrity | SHA-256 of the file; exact duplicates are rejected. |
+| 2 | Extracting document text | Format-specific loader (see below). |
+| 3 | Running cross-format deduplication | Word-set hash, Jaccard similarity and containment checks. |
+| 4 | Scanning PII and generating embeddings | spaCy/regex PII scan, parent–child chunking. |
+| 5 | Committing to vault | Registry row, parent pages and Chroma chunks are written. |
+
+**Format loaders and parent-page granularity**
+
+| Format | Parent page unit | Notes |
+|---|---|---|
+| PDF | One physical page | Repeating headers/footers (appearing on ≥50% of pages when 3+ pages) are removed; broken table pipes and duplicate lines are cleaned. Image-only (scanned) PDFs are rejected. |
+| DOCX | 50 paragraphs | Table rows are flattened into ` \| `-separated text. |
+| CSV | 30 rows | Each row becomes `key: value \| key: value`, prefixed by the column list. |
+| JSON | 20 array items | A single JSON object becomes one page. |
+
+**Chunking.** Each parent page is split into child chunks with `RecursiveCharacterTextSplitter` (`chunk_size=400`, `chunk_overlap=50`). Each child carries metadata: `parent_id`, `doc_id`, `doc_name`, `file_format`, `source_type`, `sensitivity`.
+
+**Collection mapping**
+
+| Source type | Chroma collection |
+|---|---|
+| `document` | `unstructured_docs` |
+| `report` | `reports` |
+| `csv` | `csv_data` |
+| `json_log`, `audit` | `json_logs` |
+
+If no valid `source_type` is supplied at upload, it is derived from the file format (PDF/DOCX → documents, CSV → csv, JSON → json_log).
+
+**Allowed upload formats:** `.pdf`, `.docx`, `.csv`, `.json`.
+
+**Job lifecycle.** Job state is held in the in-memory `JOB_STORE` and removed 300 seconds after completion or failure. The temporary upload file is always deleted.
+
+### 5.2 Deduplication and Version Replacement
+
+DocSecure treats duplicates at three levels.
+
+1. **Exact file:** identical SHA-256 → rejected.
+2. **Identical content:** identical normalised word-set hash within the same format family → rejected. PDF and DOCX are treated as one family; CSV and JSON are compared only against their own format.
+3. **Near duplicate / new version:** for every existing document in the comparison family, Jaccard similarity and containment (share of the old document's words present in the new one) are computed.
+
+| Threshold (config.py) | Value | Effect |
+|---|---|---|
+| `EXACT_THRESHOLD` | 0.97 | Same format, similarity ≥ 0.97 → rejected as duplicate. |
+| `CROSS_FORMAT_THRESHOLD` | 0.90 | Different format (PDF vs DOCX), similarity ≥ 0.90 → rejected as duplicate. |
+| `UPDATE_THRESHOLD` | 0.50 | Same format, similarity ≥ 0.50 → treated as an updated version. |
+| `CONTAINMENT_THRESHOLD` | 0.80 | Same format, containment ≥ 0.80 → treated as an updated version. |
+
+When an updated version is detected, the best-matching older document is **deleted** (registry row, parent pages, Chroma chunks, semantic cache) and the new document is indexed in its place. If the uploader did not specify an access list, the **department and employee ACLs of the replaced document are inherited**.
+
+Word extraction normalises Unicode (NFKC), removes hyphenated line breaks and keeps lower-case alphabetic tokens of three or more letters, so formatting-only differences do not defeat detection.
+
+### 5.3 Query Pipeline
+
+`POST /query` accepts `question`, optional `doc_id` and `mode` (`turbo` or `local`).
+
+1. **Authenticate** the caller via `X-Sat-Token`.
+2. **Guardrail:** if the caller is an `employee` and the question contains a restricted keyword, the request is blocked with HTTP 403 and audited.
+3. **Embed** the question with FastEmbed.
+4. **Cache lookup** (see 5.4). A valid hit returns immediately.
+5. **Retrieve candidates:**
+   - *Scoped query (`doc_id` provided):* ACL is verified, then top 20 chunks are retrieved with a `doc_id` filter from the document's collection.
+   - *Unscoped query:* the question is routed to one or more source types by keyword (below); top 12 chunks are retrieved per routed collection, and each chunk is kept only if the user passes the ACL check for its document. If nothing is found, a fallback search runs on the `documents` collection (top 10).
+6. **Rerank** all candidates with FlashRank.
+7. **Entity boost:** query entities (capitalised terms plus spaCy entities) found in a chunk add `+0.08` per hit to its score.
+8. **Adaptive budget:**
+
+   | Condition | Pages used | Total character cap | Per-page cap |
+   |---|---|---|---|
+   | Not a broad query **and** top score ≥ 0.85 | 3 | 4,500 | 2,200 |
+   | Otherwise | 6 | 9,500 | 2,600 |
+
+   A query is "broad" if it contains terms such as *all, types, list, categories, explain, compare, difference, summary, steps, overview, kinds, classification, models, layers, protocols*.
+9. **Expand to parent pages** and compress each page (5.5).
+10. **Generate** the answer (5.6). If any retrieved chunk belongs to a `restricted` document, or the user chose Local mode, the local model is forced.
+11. **Assemble the response:** answer, engine used, latency, token savings, sources (file, pages, sensitivity, chunk refs), confidence and a retrieval trace.
+12. **Cache, audit and touch:** the response is cached, written to the audit log, and `last_activity` is updated for each source document.
+
+**Source-type routing keywords** (`config.py`)
+
+| Source type | Trigger keywords |
+|---|---|
+| `json_log` | log, alert, event, incident, error, warning, trace |
+| `csv` | table, row, column, dataset, spreadsheet, numbers, figures, data |
+| `audit` | compliance, regulation, policy violation, access record, who accessed |
+| `report` | report, summary, analysis, findings, recommendation, technical |
+| *(no match)* | defaults to `document` and `report` |
+
+**Retrieval trace** returned to the client includes `cache_hit`, `sovereign_locked`, `entities_matched`, `routed_to`, `chunks_retrieved` and `chunks_used`.
+
+### 5.4 Semantic Cache
+
+- Implemented with a FAISS `IndexFlatL2` (dimension 384) plus a dictionary of stored responses.
+- A candidate is a hit when its squared L2 distance to the question embedding is **below 0.14**.
+- A cached entry is only reused if its **scope matches exactly** (`doc_id` and `mode`) **and** the requesting user currently has access to **every** source document in the cached answer. This prevents one user's cached answer from leaking content to a user without access.
+- Hits are labelled `semantic-cache (<original engine>)`, report `tokens_saved_pct = 100`, and record the estimated tokens saved in the audit log.
+- The cache is persisted to disk asynchronously after each new entry and again on shutdown.
+- **The entire cache is cleared** whenever a document is deleted, renamed, replaced or has its access/sensitivity changed, and whenever a user is updated, has a token reset, or is deleted. Administrators can also clear it manually (`DELETE /cache`).
+
+### 5.5 Context Pruning and Token Accounting
+
+`compress_page_for_query` performs safe extractive pruning on each parent page that exceeds the per-page cap:
+
+1. Page text is cleaned (duplicate lines and table noise removed).
+2. spaCy splits the text into sentences.
+3. Each sentence is scored: `entity hits × 3.0 + question-token hits × 1.5 + 1.2` if it looks like a heading.
+4. The highest-scoring sentences and their immediate neighbours are kept, **in original reading order**, within the character budget. Negations and grammar are therefore preserved.
+
+**Token accounting** (approximation: 4 characters ≈ 1 token)
+
+| Metric | Definition |
+|---|---|
+| Raw baseline | Total characters of every candidate parent page considered. |
+| LLM tokens | Characters of the context actually sent. |
+| Pruned saved tokens | Raw baseline − LLM tokens. |
+| Cache saved tokens | Estimated raw tokens avoided on a cache hit. |
+| Reduction % | (cache saved + pruned saved) ÷ (cache saved + pruned saved + LLM tokens). |
+
+These values are stored per query in `query_audit` and surfaced in the **Overhead** chart.
+
+### 5.6 LLM Cascade and Sovereign Mode
+
+`generate_with_cascade(context, question, force_local)` in `config.py`:
+
+| Tier | Provider | Models (in order) | Timeout | Max output tokens |
+|---|---|---|---|---|
+| 1 | Groq (OpenAI-compatible API) | `GROQ_MODELS` | 14 s | 1500 |
+| 2 | Google Gemini (`generateContent`) | `GEMINI_MODELS` | 18 s | 700 |
+| 3 | OpenRouter | `OPENROUTER_MODELS` | 22 s | 1500 |
+| 4 | Local Ollama (`LOCAL_OLLAMA_MODEL`) | single model | — | context window 4096 |
+
+- Within each tier every model is tried in order; the first HTTP 200 response wins. A tier is skipped entirely if its API key is not set.
+- If all cloud tiers fail, the local model answers and the engine is labelled `local/<model> (fallback)`.
+- When `force_local` is true (Local mode selected, or any source is `restricted`), the cloud is **never contacted** and the engine is labelled `local/<model> (sovereign)`.
+- If the local model also fails, the API returns HTTP 503.
+- All tiers use temperature `0.15` and a shared system prompt that enforces: answer only from context, natural paragraphs, bullets only for enumerations, no greetings, no internal IDs, and a one-sentence refusal when the context lacks the answer.
+
+> **Action required:** the model identifiers in `GROQ_MODELS`, `GEMINI_MODELS` and `OPENROUTER_MODELS` are plain strings. Verify each one against the provider's current model catalogue and update the lists to match what your API keys can access; an unavailable model is simply skipped, but it adds latency before the next model is tried.
+
+### 5.7 Confidence Scoring
+
+Confidence is derived from the top reranker score after entity boosting (capped at 0.99).
+
+| Label | Top score |
+|---|---|
+| `high` | ≥ 0.75 |
+| `medium` | 0.45 – 0.74 |
+| `low` | < 0.45 |
+
+The response also reports the number of distinct source documents used.
+
+---
+
+## 6. Security Model
+
+### Authentication
+- Every request carries the header **`X-Sat-Token`** (Secure Access Token).
+- Tokens are looked up in the `users` table. Missing or unknown tokens return HTTP 401.
+- The browser stores the token in `sessionStorage`, so it is discarded when the tab is closed. A 401 on any later call signs the user out automatically.
+
+### Roles
+
+| Capability | `employee` | `admin` |
+|---|---|---|
+| Ask questions | Yes, within authorised documents | Yes, across all documents |
+| View Files page | Yes (authorised files only) | Uses the Registry instead |
+| Upload / rename / delete / edit access | No | Yes |
+| Manage users, reset tokens | No | Yes |
+| View audit log, analytics, clear cache | No | Yes |
+| Subject to keyword guardrail | **Yes** | No |
+
+### Document access control
+
+A document is visible to a user when **any** of the following is true (`employee_has_doc_access`):
+
+1. The user is an `admin`.
+2. The user's department (case-insensitive) is in the document's `allowed_departments`.
+3. The user's SAT token is in the document's `allowed_employees` list.
+
+A document with **no** departments and **no** employees assigned is visible to **admins only**.
+
+ACL checks are applied at retrieval time, at cache-hit time, when a document is targeted directly, and in the document listing.
+
+### Sensitivity levels
+
+| Level | Meaning |
+|---|---|
+| `general` | Normal handling. A PII note is shown after upload if PII is detected. |
+| `confidential` | Labelled in the UI; cloud generation allowed. |
+| `restricted` | **Sovereign lock:** answers using this document are generated by the local model only. |
+
+Sensitivity changes are synchronised into the Chroma chunk metadata so the sovereign lock takes effect immediately.
+
+### Keyword guardrail
+
+For employees, questions containing any of the following are blocked and logged as `guardrail`:
+
+`salary, payroll, termination, legal dispute, lawsuit, password, credentials, pii, ssn, classified, acquisition, merger, layoff, insider`
+
+### Audit trail
+
+Every query (answered, cached, blocked, or no-match) is recorded with user, role, department, question, an answer summary (first 200 characters), sources, engine, timestamp, blocked flag and token metrics. Blocked entries are labelled `BLOCKED · ACL` or `BLOCKED · GUARDRAIL` in the UI.
+
+### Protected accounts
+The bootstrap administrator (`EMP-ADMIN-001`) cannot be deleted, and its token cannot be reset through the API. Deleting a user also **removes that user's token from every document ACL**; resetting a token **rewrites it in every document ACL**.
+
+---
+
+## 7. Data Model
+
+All relational data lives in `storage/docsecure.db` (SQLite, WAL journal, `synchronous=NORMAL`). Schema creation and column migrations run automatically at start-up.
+
+### `users`
+| Column | Notes |
+|---|---|
+| `user_id` | UUID primary key |
+| `emp_id` | Unique employee ID (e.g. `EMP-1042`) |
+| `first_name`, `last_name`, `department`, `job_title`, `email`, `reporting_manager` | Profile fields |
+| `career_level` | Defaults to `CL-8` (admin: `CL-1`) |
+| `date_of_joining` | ISO date string |
+| `role` | `employee` (default) or `admin` |
+| `sat_token` | Unique Secure Access Token |
+
+### `documents_registry`
+| Column | Notes |
+|---|---|
+| `doc_id` | UUID primary key |
+| `filename`, `file_format`, `source_type`, `total_pages` | Document metadata |
+| `upload_time`, `last_activity` | Last activity updates whenever the document is used as a source |
+| `file_hash` | SHA-256 (unique partial index) |
+| `text_hash` | Hash of the normalised word set (unique partial index) |
+| `word_set` | Comma-separated words used for similarity comparison |
+| `sensitivity` | `general` / `confidential` / `restricted` |
+| `allowed_employees` | Comma-separated SAT tokens |
+| `allowed_departments` | Comma-separated department names |
+| `pii_summary` | Detected PII categories |
+| `file_size`, `uploaded_by` | Added by migration |
+
+### `parent_pages`
+`id` (`<doc_id>_page_<n>`) and `text_content` — full parent text used for answer context.
+
+### `query_audit`
+`audit_id`, `user_id`, `emp_id`, `full_name`, `role`, `department`, `question`, `answer_summary`, `sources_used` (JSON), `engine_used`, `timestamp`, `access_denied`, `cache_saved_tokens`, `pruned_saved_tokens`, `llm_tokens`.
+
+### Vector and cache stores
+- **ChromaDB** (`storage/chroma_db`): `unstructured_docs`, `csv_data`, `json_logs`, `reports`.
+- **FAISS** (`storage/faiss_cache.index` + `cache_texts.pkl`): question embeddings and their cached responses.
+
+---
+
+## 8. Configuration
+
+### Environment variables (`.env`)
+
+| Variable | Default | Description |
+|---|---|---|
+| `GROQ_API_KEY` | *(empty)* | Enables Tier 1. |
+| `GEMINI_API_KEY` | *(empty)* | Enables Tier 2. |
+| `OPENROUTER_API_KEY` | *(empty)* | Enables Tier 3. |
+| `LOCAL_OLLAMA_MODEL` | `llama3.2:latest` | Ollama model for sovereign and fallback answers. |
+| `ADMIN_SAT_TOKEN` | *(auto-generated)* | Fixes the administrator token. If empty on first run, a random `sat-admin-…` token is generated and printed to the console. |
+| `DOCSECURE_THREADS` | `4` | CPU threads for the local LLM. |
+| `DOCSECURE_STORAGE_QUOTA_MB` | `500` | Storage quota **shown in analytics** (see limitations). |
+
+Example `.env`:
+
+```env
+GROQ_API_KEY=your_groq_key
+GEMINI_API_KEY=your_gemini_key
+OPENROUTER_API_KEY=your_openrouter_key
+LOCAL_OLLAMA_MODEL=llama3.2:latest
+ADMIN_SAT_TOKEN=choose-a-long-random-secret
+DOCSECURE_THREADS=4
+DOCSECURE_STORAGE_QUOTA_MB=500
+```
+
+All cloud keys are optional. With none configured, DocSecure runs fully on the local model.
+
+### Tunable constants (`config.py`)
+
+| Constant | Purpose |
+|---|---|
+| `EXACT_THRESHOLD`, `CROSS_FORMAT_THRESHOLD`, `UPDATE_THRESHOLD`, `CONTAINMENT_THRESHOLD` | Deduplication behaviour (5.2) |
+| `GROQ_MODELS`, `GEMINI_MODELS`, `OPENROUTER_MODELS` | Ordered model fallbacks per provider |
+| `SENSITIVE_KEYWORDS` | Employee query guardrail list |
+| `QUERY_ROUTING_KEYWORDS`, `SOURCE_TYPE_LABELS` | Source-type routing |
+| `SYSTEM_PROMPT_TEXT` | System prompt shared by all LLM tiers |
+| `FAISS_DIM` | Must equal the embedding dimension (384 for `bge-small-en-v1.5`) |
+
+### Hard-coded values in `main.py`
+Chunk size 400 / overlap 50, cache distance threshold 0.14, entity boost 0.08, adaptive budgets, CORS origins (`http://127.0.0.1:8000`, `http://localhost:8000`), job retention 300 s.
+
+---
+
+## 9. Installation and Setup
+
+### Prerequisites
+- **Python 3.10+** (3.11 recommended)
+- **Ollama** installed and running (required for Local mode, restricted documents and last-resort fallback)
+- Internet access on first run to download the embedding model and reranker weights
+- On **Windows**: `tzdata` (needed by `zoneinfo` for the `Asia/Kolkata` timezone)
+
+### Steps
+
+```bash
+# 1. Create and activate a virtual environment
+python -m venv venv
+# Windows
+venv\Scripts\activate
+# Linux / macOS
+source venv/bin/activate
+
+# 2. Install dependencies
+pip install -r requirements.txt
+
+# 3. Download the spaCy model
+python -m spacy download en_core_web_sm
+
+# 4. Pull the local LLM
+ollama pull llama3.2:latest
+
+# 5. Create the .env file (see Section 8)
+```
+
+Key packages the application imports (for cross-checking your `requirements.txt`): `fastapi`, `uvicorn`, `python-multipart`, `pydantic`, `python-dotenv`, `httpx`, `numpy`, `faiss-cpu`, `chromadb`, `langchain-core`, `langchain-community`, `langchain-chroma`, `langchain-text-splitters`, `langchain-ollama`, `fastembed`, `flashrank`, `pymupdf`, `python-docx`, `spacy`, `tzdata` (Windows).
+
+> `python-multipart` is mandatory: the upload, rename and access endpoints use `Form(...)` / `File(...)`, and FastAPI will fail at start-up without it.
+
+---
+
+## 10. Running the Application
+
+```bash
+uvicorn main:app --host 127.0.0.1 --port 8000
+```
+
+Open **http://127.0.0.1:8000** in a browser. Interactive API documentation is available at `/docs`.
+
+Notes:
+- Use host `127.0.0.1` or `localhost` on port **8000**. The CORS policy only allows these origins; change `allow_origins` in `main.py` if you deploy elsewhere.
+- Avoid `--reload` in normal use. Each reload re-initialises spaCy, FastEmbed, FlashRank and ChromaDB, which is slow.
+- Run a **single worker**. The FAISS cache, `JOB_STORE` and database lock are in-process; multiple workers would each hold separate copies.
+
+### First start and administrator bootstrap
+
+On first run the system creates the administrator `EMP-ADMIN-001` and prints:
+
+```
+==========================================================
+  DOCSECURE ADMIN ACCOUNT INITIALIZED
+  SAT Token : sat-admin-xxxxxxxxxxxxxxxxxxxx
+==========================================================
+```
+
+Copy this token — it is the administrator login. To set your own, define `ADMIN_SAT_TOKEN` in `.env` before first run. On later starts, if `ADMIN_SAT_TOKEN` is set, it is re-applied to the administrator account.
+
+### Recommended first-use workflow
+1. Sign in with the admin token.
+2. **Users** → create employees; copy each generated token (shown once in a reveal dialog) and hand it to the employee.
+3. **Registry** → *Upload*, choose sensitivity, and assign departments and/or individual employees.
+4. Sign in as an employee (another browser or private window) and ask questions.
+5. Review activity under **Audit Log** and **Overview**.
+
+---
+
+## 11. Frontend Guide
+
+### Routes (hash-based)
+
+| Route | Page | Access |
+|---|---|---|
+| `#/ask` | Ask AI: chat hub and active chat | All users |
+| `#/vault` | Files: authorised documents | Employees (admins are redirected to the Registry) |
+| `#/profile` | Profile: details, masked token, file count | All users |
+| `#/admin/overview` | Analytics dashboard | Admin |
+| `#/admin/documents` | Document registry | Admin |
+| `#/admin/users` | User management | Admin |
+| `#/admin/audit` | Audit log | Admin |
+
+Employees navigating to an admin route are redirected to `#/ask` with an error toast.
+
+### Ask AI
+- **Chat hub** lists saved conversations (most recent first) with search, delete and *Clear history*.
+- **Composer:** Enter sends, Shift+Enter inserts a new line; the textarea auto-resizes.
+- **Scope selector (“+” menu):** limit a question to one file or leave it on *All my documents*; a scope chip shows the active file.
+- **Model pill:** *Cloud* (turbo cascade) or *Local*; the choice is remembered.
+- **Answer card:** formatted answer, confidence badge, engine badge, latency, tokens-saved badge, a *Restricted · local* badge for sovereign answers, source chips with page numbers, and a Copy button.
+- **Non-blocking:** if the user leaves the page mid-query, a clickable toast announces the answer when ready. Failed queries show a *Try again* button.
+- **Storage:** chat history is kept in the browser's `localStorage`, keyed by employee ID, capped at the 30 most recent chats. It is **not** stored on the server and does not follow the user across devices.
+
+### Files (employees)
+Searchable, format-filtered, paginated table (9 rows per page) with name, upload time, last activity (IST) and sensitivity. Row menu: *Ask file* and *Properties*.
+
+### Admin Registry
+Everything in Files plus: **Upload** drawer (drag-and-drop, sensitivity, department and employee access), **Edit access**, **Rename** (file extension is locked), **Delete** (removes registry entry, vector chunks and clears the cache), and **Clear cache**. The upload drawer shows live ingestion steps and a mini progress pill, so the drawer can be closed while indexing continues. Sign-out and tab close are blocked while indexing is in progress.
+
+### Admin Users
+Create, edit and delete employees; reset a token (new token shown once in a reveal modal); date-of-joining picker; field validation.
+
+### Admin Audit Log
+Search, filter by status (all / allowed / blocked) and by engine (all / cache / local / cloud), paginate (up to the latest 300 entries), and **export the full log as CSV** with IST timestamps.
+
+### Profile
+Displays employee details, career level, date of joining, a masked token with Show / Hide / Copy controls, and the number of files cleared for the session.
+
+### Keyboard shortcuts
+
+| Shortcut | Action |
+|---|---|
+| `Ctrl/Cmd + B` | Toggle sidebar |
+| `Esc` | Close menus, popovers, drawers and dialogs |
+| `Enter` / `Shift + Enter` | Send / new line in the composer |
+
+---
+
+## 12. API Reference
+
+Base URL: `http://127.0.0.1:8000`. All endpoints except `/`, `/health` and `/static/*` require `X-Sat-Token`. Interactive docs: `/docs`.
+
+### System
+
+| Method | Path | Auth | Description |
+|---|---|---|---|
+| GET | `/` | — | Serves the SPA (`templates/index.html`). |
+| GET | `/health` | — | Status, version and active engine summary. |
+| DELETE | `/cache` | Admin | Purge the semantic cache. |
+
+### Auth and profile
+
+| Method | Path | Auth | Description |
+|---|---|---|---|
+| GET | `/me` | Any | Current user profile and local model name. |
+| GET | `/me/activity?limit=10` | Any | Recent queries for the caller (limit 1–50). |
+
+### Users (admin)
+
+| Method | Path | Description |
+|---|---|---|
+| POST | `/users/create` | Provision an employee; returns the generated `sat_token`. |
+| GET | `/users/list` | List all users. |
+| PATCH | `/users/{emp_id}` | Update profile fields (employee ID may be changed). |
+| POST | `/users/{emp_id}/reset-sat` | Issue a new token and rewrite it in all document ACLs. |
+| DELETE | `/users/delete/{emp_id}` | Delete a user and purge their token from all ACLs. |
+
+### Documents
+
+| Method | Path | Auth | Description |
+|---|---|---|---|
+| POST | `/upload` | Admin | Multipart upload; returns `job_id`. |
+| GET | `/upload/status/{job_id}` | Admin | Poll ingestion: `processing`, `done` or `failed`. |
+| GET | `/documents` | Any | Documents the caller may access. |
+| DELETE | `/documents/{doc_id}` | Admin | Delete document, chunks and cache. |
+| PATCH | `/documents/{doc_id}/rename` | Admin | Form field `new_name`; extension preserved. |
+| PATCH | `/documents/{doc_id}/access` | Admin | Form fields `sensitivity`, `allowed_employee_sats`, `allowed_departments`. |
+
+**Upload form fields:** `file` (required), `source_type` (`document`, `csv`, `json_log`, `audit`, `report`; optional), `sensitivity` (`general` default, `confidential`, `restricted`), `allowed_employee_sats` (comma-separated), `allowed_departments` (comma-separated).
+
+### Query
+
+| Method | Path | Auth | Description |
+|---|---|---|---|
+| POST | `/query` | Any | Ask a question. |
+
+Request body:
+
+```json
+{
+  "question": "What are the different types of network topologies?",
+  "doc_id": null,
+  "mode": "turbo"
+}
+```
+
+Response (abridged):
+
+```json
+{
+  "answer": "...",
+  "llm": "groq/openai/gpt-oss-120b",
+  "latency_s": 1.84,
+  "tokens_saved_pct": 62,
+  "sources": [
+    {
+      "filename": "networking-guide.pdf",
+      "doc_id": "…",
+      "source_type": "document",
+      "sensitivity": "general",
+      "pages": "3, 4",
+      "chunk_refs": ["…_page_2", "…_page_3"]
+    }
+  ],
+  "confidence": { "score": 0.82, "label": "high", "sources_used": 1, "note": "…" },
+  "retrieval_trace": {
+    "cache_hit": false,
+    "sovereign_locked": false,
+    "entities_matched": [],
+    "routed_to": ["document", "report"],
+    "chunks_retrieved": 24,
+    "chunks_used": 3
+  }
+}
+```
+
+**Common status codes:** `401` missing/invalid token · `403` guardrail or document access denied · `404` target document not found · `503` all LLM options failed · `500` unexpected failure.
+
+### Audit and analytics (admin)
+
+| Method | Path | Description |
+|---|---|---|
+| GET | `/audit?limit=100` | Audit entries (limit 1–500). |
+| GET | `/audit/export` | CSV download, IST timestamps. |
+| GET | `/admin/analytics` | KPIs, trends, storage and token overhead. |
+
+### Example (curl)
+
+```bash
+# Ask a question
+curl -X POST http://127.0.0.1:8000/query \
+  -H "Content-Type: application/json" \
+  -H "X-Sat-Token: <your-token>" \
+  -d '{"question":"Summarise the leave policy","mode":"turbo"}'
+
+# Upload a document (admin)
+curl -X POST http://127.0.0.1:8000/upload \
+  -H "X-Sat-Token: <admin-token>" \
+  -F "file=@policy.pdf" \
+  -F "sensitivity=confidential" \
+  -F "allowed_departments=Human Resources,Finance"
+
+# Poll ingestion
+curl http://127.0.0.1:8000/upload/status/<job_id> -H "X-Sat-Token: <admin-token>"
 ```
 
 ---
 
-## 📡 API Integration Specification
+## 13. Admin Analytics
 
-AegisMind AI operates via a fully documented RESTful API layer. Every restricted interaction requires an active `X-Sat-Token` injected into the network request context.
+The **Overview** page is backed by `GET /admin/analytics` and rendered by `charts.js` with Chart.js.
 
-| HTTP Method | Route Endpoint | Target Consumer Scope | Functional Execution |
-|---|---|---|---|
-| `GET` | `/health` | System Monitors | Pulls real-time engine health, collection counts, and thread allocation maps. |
-| `GET` | `/me` | Identity Layer | Extracts user identity, operational metadata, and active role scope from token. |
-| `POST` | `/users/create` | Admin Only | Onboards employees via strict regex filters and generates a unique secure SAT. |
-| `GET` | `/users/list` | Admin Only | Pulls full registry data from directory store for corporate directory tracking. |
-| `DELETE` | `/users/delete/{id}` | Admin Only | Decommissions access, wiping employee references from all active document ACLs. |
-| `POST` | `/upload` | Admin Only | Streams multi-format payloads, enforces deduplication, and maps access matrices. |
-| `POST` | `/query` | Authenticated | Executes deep semantic query traversal across cache, routed vector DB, and reranker. |
-| `GET` | `/documents` | Authenticated | Pulls system inventory filtering for records explicitly matching user access. |
-| `PATCH` | `/documents/{id}/access` | Admin Only | Updates real-time ACL matrix configuration settings for a given target file. |
-| `DELETE` | `/cache` | Admin Only | Purges FAISS indexing layers to invalidate active cache memories on demand. |
-| `GET` | `/audit` | Admin Only | Pulls chronologically tracked event trails from compliance ledger. |
+**KPI cards:** active employees, indexed documents, total queries, blocked attempts, cache hit rate.
 
----
+**Views**
 
-## ⚡ Architectural Performance Profile & Hardware Tuning
+| Tab | Visualisation | Details |
+|---|---|---|
+| Volume | Line / bar chart | Daily (current month), weekly (Sunday–Saturday), monthly (current year) and a custom date range using the last 366 days of daily data. |
+| Ratio | Doughnut | Indexed documents by file format. |
+| Departments | Bar | Queries per department (standard list plus *Other*). |
+| Storage | Doughnut | Used vs free space against the configured quota. |
+| Overhead | Doughnut | Token split between cache savings, pruning savings and LLM tokens, with overall reduction percentage. |
 
-- **On-Device Inference Optimization:** Running entirely on-device with zero cloud dependencies to ensure data privacy, raw pipeline inference execution on local CPU completes in 1.5–3 minutes under standard execution configurations. However, performance can be heavily accelerated by setting the `AEGISMIND_THREADS` environment variable to match the exact physical performance cores of the system, optimizing execution threading via Ollama without CPU thrashing.
-- **Sub-Second Semantic Reuse:** Repeated or semantically equivalent questions (FAISS L2 boundary < 0.15) completely bypass the LLM processing chain, serving secure cached answers in <1 second.
-- **Context Footprint Optimization:** By utilizing targeted multi-silo collection routing and precise parent-window text slicing rather than passing bloated document segments, global vector scanning overhead is reduced by roughly ~40%, drastically conserving local compute cycles.
-- **Hardware Lifecycle Safeguards:** Disk serialization transactions for the FAISS cache index are bound strictly to application shutdown lifecycles, eliminating continuous per-query I/O writes and preventing premature SSD degradation.
+All date bucketing uses the **Asia/Kolkata (IST)** timezone.
 
 ---
 
-## 🤝 Enterprise Access & Collaboration
+## 14. Operational Notes
 
-Because AegisMind AI is a proprietary intellectual property built for enterprise compliance, the core implementation source code (`main.py`, `app.py`, vectors, and database configurations) is maintained within a secure, audited private repository.
+- **Backups:** back up the whole `storage/` directory together. SQLite, ChromaDB and the FAISS cache are consistent only as a set (the cache can be safely deleted; it will be rebuilt as questions are asked).
+- **Re-indexing after changing the embedding model:** delete `storage/chroma_db`, the FAISS files and re-upload documents; also update `FAISS_DIM` if the vector size changes.
+- **Cache behaviour:** the cache is deliberately conservative. Any change that could affect who may see what clears it entirely.
+- **Restart behaviour:** `JOB_STORE` is in-memory, so an in-progress ingestion job is lost if the server restarts mid-upload.
+- **First-start time:** loading spaCy, FastEmbed and FlashRank can take several seconds; the first run also downloads model weights.
+- **Logging:** cascade decisions are printed to the console (`[LLM Cascade] Served by …`), which is useful for verifying which tier actually answered.
 
-**How to Request Access for Evaluation:**
+---
 
-If you are a technical recruiter, engineering lead, or prospective enterprise partner wishing to evaluate the source code, inspect the underlying database schemas, or discuss commercial integration:
+## 15. Known Limitations and Hardening Recommendations
 
-- **Submit a Formal Request:** Please reach out through professional channels (LinkedIn/Email) stating your organization and purpose.
-- **Repository Invitation:** Upon verification, your GitHub identity will be provisioned with temporary/permanent read-access as an authorized collaborator to the private production repository here: [Secure Private Repository Link]
-- **Enterprise Inquiries:** For custom enterprise feature development or localized RAG deployment strategies, please submit a formal business brief.
+This section is intended to support production planning.
+
+| Area | Current behaviour | Recommendation |
+|---|---|---|
+| Token storage | SAT tokens are stored in plain text in SQLite and are returned by `/users/list` to administrators. Document ACLs store raw tokens. | Store a hash of each token; reference ACLs by `user_id` / `emp_id` instead of token. |
+| Transport | The application serves plain HTTP. | Place behind a TLS-terminating reverse proxy (Nginx, Caddy) for any non-local deployment. |
+| Brute force | No login rate limiting or lockout. | Add rate limiting and failed-attempt auditing. |
+| Cloud data exposure | `confidential` documents may be sent to third-party LLM providers. Only `restricted` forces local inference. | Classify genuinely sensitive material as `restricted`, or add an organisation-wide “local only” switch. |
+| Guardrail scope | Keyword guardrail applies to employees only and is substring-based. | Extend with semantic classification if stricter policy enforcement is required. |
+| Scanned documents | Image-only PDFs are rejected; there is no OCR. | Add an OCR stage (e.g. Tesseract) if scanned files must be supported. |
+| Storage quota | `DOCSECURE_STORAGE_QUOTA_MB` is used for analytics display only and is **not enforced** at upload. | Reject uploads when the quota would be exceeded. |
+| Upload size | No explicit file-size limit. | Enforce a maximum size at the proxy or in the endpoint. |
+| Cache invalidation | Whole cache is cleared on any ACL-affecting change. | Acceptable at small scale; consider per-document invalidation for large deployments. |
+| Concurrency | Single process; one SQLite connection with a global lock; in-memory job store. | Run a single worker, or migrate to a server database and a shared job/cache store for scale-out. |
+| Chat history | Stored in browser `localStorage` only. | Persist server-side if cross-device history is needed. |
+| Cache payload | The FAISS cache texts are stored with `pickle`. | Only load cache files you created; consider JSON storage. |
+| Model names | Provider model IDs are static strings. | Review them periodically against provider catalogues. |
+
+---
+
+## 16. Troubleshooting
+
+| Symptom | Likely cause | Resolution |
+|---|---|---|
+| `RuntimeError: Form data requires "python-multipart"` | Package missing | `pip install python-multipart` |
+| `Warning: en_core_web_sm missing` | spaCy model not downloaded | `python -m spacy download en_core_web_sm`. Without it, sentence-based pruning and entity extraction degrade. |
+| `ZoneInfoNotFoundError: Asia/Kolkata` (Windows) | No IANA tz database | `pip install tzdata` |
+| Answers always show `local/... (fallback)` | No cloud keys, wrong keys, timeouts, or invalid model IDs | Check `.env`, console `[LLM Cascade]` lines, and the model lists in `config.py`. |
+| HTTP 503 “All cloud models and local Ollama … failed” | Ollama not running or model not pulled | Start Ollama and run `ollama pull <model>`. |
+| Upload fails: “Scanned image-only PDF detected” | PDF has no text layer | Provide a text-searchable PDF. |
+| Upload fails: “Denied: Duplicate of …” | Content is ≥ 97% (same format) or ≥ 90% (cross-format) similar to an existing file | Expected behaviour; adjust thresholds in `config.py` if too strict. |
+| Employee sees no files | Document has no department/employee assigned, or department name mismatch | Use **Edit access**; department matching is case-insensitive but must otherwise match exactly. |
+| Employee query returns 403 “restricted keywords” | Guardrail keyword in question | Rephrase, or contact an administrator. |
+| Browser requests blocked by CORS | App opened from another host/port | Use `http://127.0.0.1:8000`, or add the origin to `allow_origins` in `main.py`. |
+| Lost the admin token | Printed only at first creation | Set `ADMIN_SAT_TOKEN` in `.env` and restart; it is re-applied to the admin account. |
+| Blank page or missing styles/scripts | Wrong static paths in `index.html` | Ensure assets are under `static/` and referenced as `/static/...`, with `core.js` first and `app.js` last. |
+
+---
 
 
-### Engineered and Developed by Jai Verma
+## 17. License & Author
+
+This project is licensed under the **GNU General Public License v3.0 (GPL-3.0)** — see the [LICENSE](LICENSE) file for full details.
+
+**Developed by [Jai Verma](https://github.com/Jai0406)**  
+Copyright © 2026 Jai Verma. All rights reserved.
+
+---
+
+*DocSecure v1.0 — Security. Intelligence. Trust.*
