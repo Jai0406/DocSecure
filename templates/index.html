@@ -1,0 +1,1166 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>DocSecure</title>
+  <link rel="icon" type="image/svg+xml" href="/static/favicon.svg" />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="/static/css/style.css?v=32" />
+  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/flatpickr/dist/flatpickr.min.css" />
+  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/flatpickr/dist/themes/dark.css" />
+  <script src="https://cdn.jsdelivr.net/npm/flatpickr"></script>
+  <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
+</head>
+<body>
+  <!-- Ambient Obsidian + Cobalt + Violet Mesh -->
+  <div class="ambient-canvas" aria-hidden="true">
+    <div class="glow-cobalt"></div>
+    <div class="glow-violet"></div>
+  </div>
+
+  <!-- Global Microcopy Toasts -->
+  <div id="toast-container" class="toast-container" aria-live="polite"></div>
+
+  <!-- Compact Background Upload Status Indicator (Bottom-Right) -->
+  <button type="button" id="upload-mini-pill" class="upload-mini-pill icon-mode hidden" title="Indexing document… Click to view progress" aria-label="Document ingestion status">
+    <span id="upload-mini-icon" class="upload-mini-icon"></span>
+    <span id="upload-mini-label" class="upload-mini-text hidden"></span>
+  </button>
+
+  <!-- ==========================================
+       VIEW 1: BOOT & SESSION LOADER
+       ========================================== -->
+  <section id="boot-screen" class="center-stage">
+    <div class="boot-stage-inner">
+      <div class="logo-float-wrap">
+        <img src="/static/favicon.svg" alt="DocSecure" class="brand-logo-hero" />
+      </div>
+
+      <h1 class="brand-title">DocSecure</h1>
+      <p class="brand-tagline">SECURITY. INTELLIGENCE. TRUST</p>
+
+      <div class="progress-track">
+        <div id="boot-progress-fill" class="progress-fill"></div>
+      </div>
+
+      <p id="boot-shimmer-caption" class="shimmer-subtitle">Zero-Trust Enterprise Document Intelligence</p>
+      <div id="boot-step-label" class="boot-step-mini mono">Initializing secure core...</div>
+    </div>
+  </section>
+
+  <!-- ==========================================
+       VIEW 2: CLEAN AUTH GATEWAY
+       ========================================== -->
+  <section id="auth-screen" class="center-stage hidden">
+    <div class="auth-stage-inner">
+      <div class="logo-float-wrap">
+        <img src="/static/favicon.svg" alt="DocSecure" class="brand-logo-hero" />
+      </div>
+
+      <h1 class="brand-title">DocSecure</h1>
+      <p class="brand-tagline auth-gap">SECURITY. INTELLIGENCE. TRUST</p>
+
+      <form id="login-form" class="auth-form">
+        <div class="input-group sat-input-wrap">
+          <input id="sat-input" type="text" placeholder="Enter Secure Access Token" autocomplete="new-password" spellcheck="false" required />
+          <span class="sat-idle-caret" aria-hidden="true"></span>
+        </div>
+        <div id="auth-error" class="inline-error hidden" role="alert"></div>
+        <button type="submit" id="login-btn" class="btn-primary full-width">
+          <span>Authenticate Session</span>
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M5 12h14M13 5l7 7-7 7"/></svg>
+        </button>
+      </form>
+    </div>
+  </section>
+
+  <!-- ==========================================
+       VIEW 3: MAIN APPLICATION SHELL
+       ========================================== -->
+  <div id="app-shell" class="app-shell hidden">
+    <!-- Mobile Sidebar Backdrop -->
+    <div id="sidebar-backdrop" class="backdrop hidden"></div>
+
+    <!-- Persistent Left Sidebar -->
+    <aside id="sidebar" class="sidebar" aria-label="Primary Navigation">
+      <div class="sidebar-header">
+        <a href="#/ask" class="sidebar-brand">
+          <img src="/static/favicon.svg" alt="DocSecure" class="brand-logo-sidebar" />
+          <div>
+            <div class="sidebar-title">DocSecure</div>
+            <div class="sidebar-sub">Security. Intelligence. Trust</div>
+          </div>
+        </a>
+      </div>
+
+      <nav class="sidebar-nav" id="sidebar-nav">
+        <div id="nav-active-pill" class="nav-active-pill" aria-hidden="true"></div>
+
+        <!-- Primary Standalone Tools -->
+        <a href="#/ask" class="nav-item active" data-route="ask" title="Ask AI">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 3l1.9 5.8a2 2 0 0 0 1.3 1.3L21 12l-5.8 1.9a2 2 0 0 0-1.3 1.3L12 21l-1.9-5.8a2 2 0 0 0-1.3-1.3L3 12l5.8-1.9a2 2 0 0 0 1.3-1.3L12 3z"/></svg>
+          <span class="nav-label">Ask AI</span>
+        </a>
+
+        <a href="#/vault" id="nav-files-link" class="nav-item" data-route="vault" title="Files">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/></svg>
+          <span class="nav-label">Files</span>
+        </a>
+
+        <!-- Admin Links (Directly under Files in order) -->
+        <div id="admin-nav-group" class="admin-links hidden">
+          <a href="#/admin/overview" class="nav-item" data-route="admin/overview" title="Overview">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/></svg>
+            <span class="nav-label">Overview</span>
+          </a>
+
+          <a href="#/admin/documents" class="nav-item" data-route="admin/documents" title="Registry">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><ellipse cx="12" cy="5" rx="9" ry="3"/><path d="M21 12c0 1.66-4 3-9 3s-9-1.34-9-3"/><path d="M3 5v14c0 1.66 4 3 9 3s9-1.34 9-3V5"/></svg>
+            <span class="nav-label">Registry</span>
+          </a>
+
+          <a href="#/admin/users" class="nav-item" data-route="admin/users" title="Users">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg>
+            <span class="nav-label">Users</span>
+          </a>
+
+          <a href="#/admin/audit" class="nav-item" data-route="admin/audit" title="Audit Log">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M9 5H7a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V7a2 2 0 0 0-2-2h-2"/><rect x="9" y="3" width="6" height="4" rx="1"/><line x1="9" y1="12" x2="15" y2="12"/><line x1="9" y1="16" x2="13" y2="16"/></svg>
+            <span class="nav-label">Audit Log</span>
+          </a>
+        </div>
+      </nav>
+    </aside>
+
+    <!-- Main Viewport -->
+    <div class="main-viewport">
+      <!-- Aligned Sticky Topbar -->
+      <header class="topbar">
+        <div class="topbar-inner">
+          <div class="topbar-left">
+            <button type="button" id="mobile-menu-btn" class="icon-btn mobile-only" aria-label="Open navigation">
+              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="3" y1="6" x2="21" y2="6"/><line x1="3" y1="12" x2="21" y2="12"/><line x1="3" y1="18" x2="21" y2="18"/></svg>
+            </button>
+            <button type="button" id="sidebar-toggle-btn" class="icon-btn sidebar-toggle" aria-label="Collapse or expand sidebar" aria-expanded="true" title="Toggle sidebar (Ctrl + B)">
+              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="4" width="18" height="16" rx="2"/><line x1="9" y1="4" x2="9" y2="20"/></svg>
+            </button>
+            <nav aria-label="Breadcrumb" class="breadcrumb" id="breadcrumb-nav">
+              <ol id="breadcrumb-list" class="breadcrumb-list"></ol>
+            </nav>
+          </div>
+
+          <div class="topbar-right">
+
+            <!-- Top-Right Profile Avatar & Popover -->
+            <div class="profile-menu-wrap" id="profile-menu-wrap">
+              <button type="button" id="profile-trigger-btn" class="profile-trigger" aria-haspopup="true" aria-expanded="false" aria-label="Account menu">
+                <span id="topbar-avatar" class="avatar-circle">AD</span>
+                <span id="topbar-user-name" class="topbar-user-name">Admin</span>
+                <svg class="chevron-icon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="6 9 12 15 18 9"/></svg>
+              </button>
+
+              <div id="profile-popover" class="profile-popover hidden" role="menu">
+                <div class="popover-header">
+                  <div class="popover-name-row">
+                    <span id="pop-full-name" class="popover-name">Admin</span>
+                    <span id="pop-emp-id" class="popover-emp mono">EMP-ADMIN-001</span>
+                  </div>
+                  <div id="pop-meta-line" class="popover-meta">Security &amp; IT</div>
+                  <div id="pop-email-line" class="popover-meta mono">admin@docsecure.com</div>
+                </div>
+                <div class="popover-divider"></div>
+                <a href="#/profile" class="popover-item" id="pop-profile-link" role="menuitem">
+                  <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2"/><circle cx="12" cy="7" r="4"/></svg>
+                  <span>Profile &amp; Access Token</span>
+                </a>
+                <button type="button" class="popover-item danger" id="pop-signout-btn" role="menuitem">
+                  <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" y1="12" x2="9" y2="12"/></svg>
+                  <span>Sign out</span>
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      </header>
+
+      <!-- Scrollable Page Content -->
+      <main id="page-scroll-area" class="page-scroll">
+        <div class="page-container">
+
+          <!-- ======================================
+               PAGE 1: ASK AI (#/ask)
+               ====================================== -->
+          <section id="view-ask" class="view-section">
+            <!-- STATE A: RECENT CHATS HUB (Default on Ask AI) -->
+            <div id="chat-hub-view" class="chat-hub-stage">
+              <div class="glass-panel chat-hub-card">
+                <div class="chat-hub-top">
+                  <div class="chat-hub-search">
+                    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg>
+                    <input type="text" id="chat-history-search" placeholder="Search chats" autocomplete="off" />
+                    <button type="button" id="chat-search-clear" class="chip-close hidden" aria-label="Clear search">&times;</button>
+                  </div>
+                  <button type="button" id="hub-new-chat-btn" class="btn-primary sm">
+                    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
+                    <span>New chat</span>
+                  </button>
+                  <button type="button" id="hub-clear-history-btn" class="btn-danger sm hidden">Clear history</button>
+                </div>
+
+                <div id="chat-hub-recent-label" class="chat-hub-section-label hidden">Recent</div>
+
+                <div id="chat-sessions-list" class="chat-hub-list"></div>
+                <div id="chat-hub-empty" class="empty-state hidden"></div>
+              </div>
+            </div>
+
+            <!-- STATE B: ACTIVE CHAT WORKSPACE -->
+            <div id="chat-active-view" class="ask-container hidden">
+              <!-- Full-width Scroll Container so scrollbar sits cleanly at screen edge -->
+              <div class="chat-thread-scroll">
+                <div id="chat-thread" class="chat-thread" aria-live="polite"></div>
+              </div>
+
+              <!-- Bottom-Docked Composer -->
+              <div class="composer-dock">
+                <div class="composer" id="composer">
+                  <div id="active-scope-bar" class="scope-chip-row hidden">
+                    <span class="scope-chip">
+                      <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/></svg>
+                      <strong id="active-scope-name"></strong>
+                      <button type="button" id="clear-scope-chip-btn" class="chip-close" aria-label="Remove document scope">&times;</button>
+                    </span>
+                  </div>
+
+                  <textarea id="query-textarea" class="composer-input" rows="1" placeholder="Ask DocSecure"></textarea>
+
+                  <div class="composer-bar">
+                    <div class="composer-left">
+                      <!-- + : choose a file -->
+                      <div class="menu-anchor">
+                        <button type="button" id="attach-btn" class="composer-icon-btn" aria-haspopup="true" aria-expanded="false" aria-label="Choose a file" title="Choose a file">
+                          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
+                        </button>
+                        <div id="attach-menu" class="floating-menu upward hidden" role="menu">
+                          <input type="text" id="attach-search" class="menu-search" placeholder="Search files" autocomplete="off" />
+                          <div id="attach-list" class="menu-list"></div>
+                        </div>
+                      </div>
+
+                      <!-- Model / mode -->
+                      <div class="menu-anchor">
+                        <button type="button" id="model-btn" class="composer-pill-btn" aria-haspopup="true" aria-expanded="false">
+                          <span id="model-btn-label">Cloud</span>
+                          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="6 9 12 15 18 9"/></svg>
+                        </button>
+                        <div id="model-menu" class="floating-menu upward hidden" role="menu">
+                          <button type="button" class="menu-option active" data-mode="turbo" role="menuitem">
+                            <span class="menu-option-title">Cloud</span>
+                            <span class="menu-option-sub">Fast</span>
+                          </button>
+                          <button type="button" class="menu-option" data-mode="local" role="menuitem">
+                            <span class="menu-option-title">Local</span>
+                            <span id="local-model-sub" class="menu-option-sub mono">phi3.5:latest</span>
+                          </button>
+                        </div>
+                      </div>
+                    </div>
+
+                    <button type="button" id="run-query-btn" class="composer-send" aria-label="Ask">
+                      <span class="sr-only">Ask</span>
+                      <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><line x1="12" y1="19" x2="12" y2="5"/><polyline points="5 12 12 5 19 12"/></svg>
+                    </button>
+                  </div>
+
+                  <!-- Hidden source of truth for the selected file -->
+                  <select id="target-doc-select" class="hidden" tabindex="-1" aria-hidden="true">
+                    <option value="">All my documents (0)</option>
+                  </select>
+                </div>
+              </div>
+            </div>
+          </section>
+
+          <!-- ======================================
+               PAGE 2: FILES (#/vault)
+               ====================================== -->
+          <section id="view-vault" class="view-section hidden">
+            <div class="page-header">
+              <div>
+                <h1 class="page-title" tabindex="-1">Files</h1>
+                <p class="page-subtitle">Documents you are cleared to query. Select any file to ask questions directly.</p>
+              </div>
+              <button type="button" id="refresh-vault-btn" class="btn-ghost" aria-label="Refresh files">
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="23 4 23 10 17 10"/><polyline points="1 20 1 14 7 14"/><path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15"/></svg>
+                <span>Refresh</span>
+              </button>
+            </div>
+
+            <!-- Filter Toolbar -->
+            <div class="toolbar-row mb-16">
+              <div class="search-input-wrap">
+                <svg class="search-icon" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg>
+                <input type="text" id="vault-search-input" placeholder="Search files.." />
+              </div>
+
+              <div class="filter-tabs" id="vault-format-tabs" role="tablist" aria-label="Filter by format">
+                <div class="filter-tab-pill" id="vault-tab-pill"></div>
+                <button type="button" class="filter-tab active" data-fmt="all">All</button>
+                <button type="button" class="filter-tab" data-fmt="pdf">PDF</button>
+                <button type="button" class="filter-tab" data-fmt="docx">DOCX</button>
+                <button type="button" class="filter-tab" data-fmt="csv">CSV</button>
+                <button type="button" class="filter-tab" data-fmt="json">JSON</button>
+              </div>
+            </div>
+
+            <div id="vault-loading-grid" class="glass-panel table-panel hidden">
+              <div class="skeleton-line w-90"></div>
+              <div class="skeleton-line w-100 mt-12"></div>
+              <div class="skeleton-line w-80 mt-12"></div>
+            </div>
+
+            <div id="vault-empty-state" class="glass-panel table-panel empty-state hidden">
+              <svg width="40" height="40" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/></svg>
+              <div class="empty-title">No files available</div>
+              <div class="empty-hint">Ask your administrator to grant access, or clear your active search filter.</div>
+            </div>
+
+            <div id="user-docs-grid" class="glass-panel table-panel hidden">
+              <div class="table-wrap">
+                <table class="data-table files-table">
+                  <thead>
+                    <tr>
+                      <th>Name</th>
+                      <th>Uploaded</th>
+                      <th>Last used</th>
+                      <th>Sensitivity</th>
+                      <th class="text-right"><span class="sr-only">Actions</span></th>
+                    </tr>
+                  </thead>
+                  <tbody id="files-table-body"></tbody>
+                </table>
+              </div>
+              <div id="files-pagination" class="table-pagination hidden"></div>
+            </div>
+
+          </section>
+
+          <!-- ======================================
+               PAGE 3: PROFILE (#/profile)
+               ====================================== -->
+          <section id="view-profile" class="view-section hidden">
+            <div class="page-header">
+              <div>
+                <h1 class="page-title" tabindex="-1">Profile</h1>
+                <p class="page-subtitle">Your identity claims, access token, and directory details.</p>
+              </div>
+            </div>
+
+            <div class="glass-panel table-panel profile-sheet">
+              <div class="profile-sheet-inner">
+                <div class="identity-head">
+                  <div id="prof-avatar-lg" class="avatar-lg">AD</div>
+                  <div class="identity-meta">
+                    <h2 id="prof-full-name" class="prof-name">Admin</h2>
+                    <div class="prof-badges">
+                      <span id="prof-role-badge" class="badge info">ADMIN</span>
+                      <span id="prof-emp-id" class="mono prof-emp">EMP-ADMIN-001</span>
+                    </div>
+                  </div>
+                </div>
+
+                <div class="prof-divider"></div>
+
+                <div class="prof-block">
+                  <div class="label-row-between mb-8">
+                    <span class="section-mini-label mb-0">ACCESS TOKEN</span>
+                    <span id="prof-token-hint" class="helper-text">Keep private · Rotated by admin</span>
+                  </div>
+                  <div class="token-display-box">
+                    <code id="prof-token-text" class="mono">••••••••••••••••</code>
+                    <div class="token-actions">
+                      <button type="button" id="prof-toggle-token-btn" class="btn-ghost sm">Show</button>
+                      <button type="button" id="prof-copy-token-btn" class="btn-ghost sm">Copy</button>
+                    </div>
+                  </div>
+                </div>
+
+                <div class="prof-divider"></div>
+
+                <div class="profile-bottom-split">
+                  <!-- Left (Red Zone): 3x2 Identity Grid -->
+                  <dl class="details-dl">
+                    <div class="dl-item">
+                      <dt>Department</dt>
+                      <dd id="prof-dept">—</dd>
+                    </div>
+                    <div class="dl-item">
+                      <dt>Designation</dt>
+                      <dd id="prof-title">—</dd>
+                    </div>
+                    <div class="dl-item">
+                      <dt>Email</dt>
+                      <dd id="prof-email" class="mono">—</dd>
+                    </div>
+                    <div class="dl-item">
+                      <dt>Reporting manager</dt>
+                      <dd id="prof-manager">—</dd>
+                    </div>
+                    <div class="dl-item">
+                      <dt>Career level</dt>
+                      <dd id="prof-career-level" class="mono">—</dd>
+                    </div>
+                    <div class="dl-item">
+                      <dt>Date of joining</dt>
+                      <dd id="prof-doj">—</dd>
+                    </div>
+                  </dl>
+
+                  <!-- Right (Green Zone): Authorized Files Access Card -->
+                  <div class="prof-access-card" id="prof-access-card">
+                    <div class="prof-access-top">
+                      <span class="section-mini-label mb-0">AUTHORIZED FILES</span>
+                      <span class="kpi-icon-chip">
+                        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/></svg>
+                      </span>
+                    </div>
+                    <div id="prof-files-count" class="prof-access-count safe">0</div>
+                    <div id="prof-files-sub" class="helper-text">Documents cleared for your session</div>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </section>
+
+          <!-- ======================================
+               PAGE 4: ADMIN OVERVIEW (#/admin/overview)
+               ====================================== -->
+          <section id="view-admin-overview" class="view-section hidden">
+            <div class="page-header compact-header">
+              <div>
+                <h1 class="page-title" tabindex="-1">Overview</h1>
+                <p class="page-subtitle">Vault health, cache efficiency, and security posture at a glance.</p>
+              </div>
+            </div>
+
+            <!-- 4 KPI Cards -->
+            <div class="kpi-grid">
+              <div class="glass-panel kpi-card">
+                <div class="kpi-top">
+                  <span class="kpi-label">ACTIVE USERS</span>
+                  <span class="kpi-icon-chip"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/></svg></span>
+                </div>
+                <div id="kpi-users" class="kpi-value">0</div>
+              </div>
+
+              <div class="glass-panel kpi-card">
+                <div class="kpi-top">
+                  <span class="kpi-label">INDEXED DOCUMENTS</span>
+                  <span class="kpi-icon-chip"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/></svg></span>
+                </div>
+                <div id="kpi-docs" class="kpi-value">0</div>
+              </div>
+
+              <div class="glass-panel kpi-card">
+                <div class="kpi-top">
+                  <span class="kpi-label">CACHE HIT RATE</span>
+                  <span class="kpi-icon-chip"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg></span>
+                </div>
+                <div id="kpi-queries" class="kpi-value">0%</div>
+              </div>
+
+              <div class="glass-panel kpi-card">
+                <div class="kpi-top">
+                  <span class="kpi-label">BLOCKED ATTEMPTS</span>
+                  <span class="kpi-icon-chip"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg></span>
+                </div>
+                <div id="kpi-blocked" class="kpi-value">0</div>
+              </div>
+            </div>
+
+            <!-- Sophisticated Horizontal View Switcher Bar -->
+            <div class="overview-toolbar mt-12">
+              <div class="filter-tabs" id="overview-view-tabs" role="tablist" aria-label="Analytics view">
+                <div class="filter-tab-pill" id="overview-view-pill"></div>
+                <button type="button" class="filter-tab active" data-ov-tab="volume">Query volume</button>
+                <button type="button" class="filter-tab" data-ov-tab="ratio">Document ratio</button>
+                <button type="button" class="filter-tab" data-ov-tab="dept">Department usage</button>
+                <button type="button" class="filter-tab" data-ov-tab="storage">Storage</button>
+                <button type="button" class="filter-tab" data-ov-tab="overhead">Overhead</button>
+              </div>
+
+              <!-- Controls for Query Volume (Daily / Weekly / Monthly / Custom inside single pill) -->
+              <div class="action-row" id="volume-controls">
+                <input type="text" id="overview-date-picker" class="sr-only" tabindex="-1" aria-hidden="true" />
+                <div class="filter-tabs" id="trend-granularity-tabs">
+                  <div class="filter-tab-pill" id="trend-tab-pill"></div>
+                  <button type="button" class="filter-tab active" data-gran="daily">Daily</button>
+                  <button type="button" class="filter-tab" data-gran="weekly">Weekly</button>
+                  <button type="button" class="filter-tab" data-gran="monthly">Monthly</button>
+                  <button type="button" class="filter-tab" data-gran="custom" id="trend-custom-btn">Custom</button>
+                </div>
+              </div>
+            </div>
+
+            <!-- Single-Pane Overview Chart Stage (Apache ECharts) -->
+            <div class="glass-panel card-pad mt-12 overview-stage">
+              <!-- Pane 1: Query Volume (Line Chart) -->
+              <div class="overview-pane" data-ov-pane="volume">
+                <div class="mb-8">
+                  <h3 class="section-title">Query volume</h3>
+                  <p class="helper-text">Hover points for exact counts · Toggle Daily, Weekly, Monthly or Custom dates</p>
+                </div>
+                <div id="chart-trend" class="chart-canvas-wrap" aria-label="Query volume line chart"></div>
+              </div>
+
+              <!-- Pane 2: Document Ratio (Bar Chart) -->
+              <div class="overview-pane hidden" data-ov-pane="ratio">
+                <div class="mb-8">
+                  <h3 class="section-title">Document ratio</h3>
+                  <p class="helper-text">Indexed document count across supported formats</p>
+                </div>
+                <div id="chart-doc-types" class="chart-canvas-wrap" aria-label="Document ratio bar chart"></div>
+              </div>
+
+              <!-- Pane 3: Department Usage (Bar Chart) -->
+              <div class="overview-pane hidden" data-ov-pane="dept">
+                <div class="mb-8">
+                  <h3 class="section-title">Department usage</h3>
+                  <p class="helper-text">Query volume distribution across departments</p>
+                </div>
+                <div id="chart-departments" class="chart-canvas-wrap" aria-label="Department usage bar chart"></div>
+              </div>
+
+              <!-- Pane 4: Storage Utilization (Donut Chart) -->
+              <div class="overview-pane hidden" data-ov-pane="storage">
+                <div class="mb-8">
+                  <h3 class="section-title">Storage</h3>
+                  <p id="storage-sub-text" class="helper-text">Available storage</p>
+                </div>
+                <div id="chart-storage" class="chart-canvas-wrap" aria-label="Storage donut chart"></div>
+              </div>
+
+              <!-- Pane 5: Overhead (Cache + Pruning vs LLM Tokens Donut Chart) -->
+              <div class="overview-pane hidden" data-ov-pane="overhead">
+                <div class="mb-8">
+                  <h3 class="section-title">Overhead</h3>
+                  <p id="overhead-sub-text" class="helper-text">Cumulative context token reduction via Cache &amp; Pruning</p>
+                </div>
+                <div id="chart-overhead" class="chart-canvas-wrap" aria-label="Overhead donut chart"></div>
+              </div>
+            </div>
+          </section>
+
+          <!-- ======================================
+               PAGE 5: REGISTRY (#/admin/documents)
+               ====================================== -->
+          <section id="view-admin-documents" class="view-section hidden">
+            <div class="page-header">
+              <div>
+                <h1 class="page-title" tabindex="-1">Registry</h1>
+                <p class="page-subtitle">Upload, classify, and control department or user access for every indexed file.</p>
+              </div>
+              <div class="action-row">
+                <button type="button" id="refresh-registry-btn" class="icon-btn" title="Refresh registry" aria-label="Refresh registry">
+                  <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="23 4 23 10 17 10"/><polyline points="1 20 1 14 7 14"/><path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15"/></svg>
+                </button>
+                <button type="button" id="purge-cache-btn" class="btn-secondary">Clear cache</button>
+                <button type="button" id="open-upload-drawer-btn" class="btn-primary">
+                  <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg>
+                  <span>Upload document</span>
+                </button>
+              </div>
+            </div>
+
+            <div class="glass-panel table-panel">
+              <div class="toolbar-row mb-16">
+                <div class="search-input-wrap">
+                  <svg class="search-icon" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg>
+                  <input type="text" id="registry-search-input" placeholder="Search files by name…" />
+                </div>
+
+                <div class="filter-tabs" id="registry-format-tabs" role="tablist" aria-label="Filter by format">
+                  <div class="filter-tab-pill" id="registry-tab-pill"></div>
+                  <button type="button" class="filter-tab active" data-fmt="all">All</button>
+                  <button type="button" class="filter-tab" data-fmt="pdf">PDF</button>
+                  <button type="button" class="filter-tab" data-fmt="docx">DOCX</button>
+                  <button type="button" class="filter-tab" data-fmt="csv">CSV</button>
+                  <button type="button" class="filter-tab" data-fmt="json">JSON</button>
+                </div>
+              </div>
+
+              <div id="registry-empty" class="empty-state hidden">
+                <svg width="40" height="40" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><ellipse cx="12" cy="5" rx="9" ry="3"/><path d="M21 12c0 1.66-4 3-9 3s-9-1.34-9-3"/><path d="M3 5v14c0 1.66 4 3 9 3s9-1.34 9-3V5"/></svg>
+                <div class="empty-title">No matching files found</div>
+                <div class="empty-hint">Upload a document or clear your active search/format filter.</div>
+              </div>
+
+              <div class="table-wrap" id="registry-table-wrap">
+                <table class="data-table">
+                  <thead>
+                    <tr>
+                      <th>Name</th>
+                      <th>Sensitivity</th>
+                      <th>Access</th>
+                      <th>Uploaded</th>
+                      <th>Last used</th>
+                      <th class="text-right"><span class="sr-only">Actions</span></th>
+                    </tr>
+                  </thead>
+                  <tbody id="registry-table-body"></tbody>
+                </table>
+              </div>
+              <div id="registry-pagination" class="table-pagination hidden"></div>
+            </div>
+          </section>
+
+          <!-- ======================================
+               PAGE 6: USERS (#/admin/users)
+               ====================================== -->
+          <section id="view-admin-users" class="view-section hidden">
+            <div class="page-header">
+              <div>
+                <h1 class="page-title" tabindex="-1">Users</h1>
+                <p class="page-subtitle">Manage employee identities, departments, and Secure Access Tokens.</p>
+              </div>
+              <button type="button" id="open-add-user-drawer-btn" class="btn-primary">
+                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
+                <span>Add user</span>
+              </button>
+            </div>
+
+            <div class="glass-panel table-panel">
+              <div class="toolbar-row mb-16">
+                <div class="search-input-wrap">
+                  <svg class="search-icon" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg>
+                  <input type="text" id="users-search-input" placeholder="Search by name, Employee ID, or department…" />
+                </div>
+              </div>
+
+              <div class="table-wrap">
+                <table class="data-table">
+                  <thead>
+                    <tr>
+                      <th>Emp ID</th>
+                      <th>Name</th>
+                      <th>Department</th>
+                      <th>Title</th>
+                      <th>Access token</th>
+                      <th class="text-right"><span class="sr-only">Actions</span></th>
+                    </tr>
+                  </thead>
+                  <tbody id="iam-table-body"></tbody>
+                </table>
+              </div>
+              <div id="users-pagination" class="table-pagination hidden"></div>
+            </div>
+          </section>
+
+          <!-- ======================================
+               PAGE 7: AUDIT LOG (#/admin/audit)
+               ====================================== -->
+          <section id="view-admin-audit" class="view-section hidden">
+            <div class="page-header">
+              <div>
+                <h1 class="page-title" tabindex="-1">Audit log</h1>
+                <p class="page-subtitle">Every question asked, which engine answered, and whether access was blocked.</p>
+              </div>
+              <div class="action-row">
+                <button type="button" id="open-my-activity-btn" class="btn-ghost">Activity</button>
+                <button type="button" id="refresh-audit-btn" class="btn-ghost">Refresh</button>
+                <button type="button" id="export-audit-btn" class="btn-secondary">Export CSV</button>
+              </div>
+            </div>
+
+            <div class="glass-panel table-panel">
+              <div class="toolbar-row mb-16">
+                <div class="search-input-wrap">
+                  <svg class="search-icon" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg>
+                  <input type="text" id="audit-search-input" placeholder="Filter by question or employee…" />
+                </div>
+
+                <div class="filter-group-inline">
+                  <div class="filter-tabs" id="audit-status-tabs" role="tablist" aria-label="Filter by status">
+                    <div class="filter-tab-pill" id="audit-tab-pill"></div>
+                    <button type="button" class="filter-tab active" data-status="all">All</button>
+                    <button type="button" class="filter-tab" data-status="allowed">Allowed</button>
+                    <button type="button" class="filter-tab" data-status="blocked">Blocked</button>
+                  </div>
+
+                  <select id="audit-engine-select" class="compact-select" aria-label="Filter by engine">
+                    <option value="all">All engines</option>
+                    <option value="cloud">Cloud</option>
+                    <option value="local">Local</option>
+                    <option value="cache">Cache</option>
+                  </select>
+                </div>
+              </div>
+
+              <div id="audit-empty" class="empty-state hidden">
+                <svg width="40" height="40" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M9 5H7a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V7a2 2 0 0 0-2-2h-2"/><rect x="9" y="3" width="6" height="4" rx="1"/></svg>
+                <div class="empty-title">No matching audit records found.</div>
+                <div class="empty-hint">Queries asked in Ask AI will appear here in real time.</div>
+              </div>
+
+              <div class="table-wrap" id="audit-table-wrap">
+                <table class="data-table">
+                  <thead>
+                    <tr>
+                      <th>User</th>
+                      <th>Department</th>
+                      <th>Query</th>
+                      <th>Time (IST)</th>
+                      <th>LLM</th>
+                      <th>Status</th>
+                    </tr>
+                  </thead>
+                  <tbody id="audit-table-body"></tbody>
+                </table>
+              </div>
+              <div id="audit-pagination" class="table-pagination hidden"></div>
+            </div>
+          </section>
+
+        </div>
+      </main>
+    </div>
+  </div>
+
+  <!-- ==========================================
+       SHARED DRAWER BACKDROP & SLIDE-OVER DRAWERS
+       ========================================== -->
+  <div id="drawer-backdrop" class="backdrop hidden"></div>
+
+  <!-- DRAWER 1: UPLOAD DOCUMENT -->
+  <aside id="drawer-upload" class="drawer hidden" role="dialog" aria-modal="true" aria-labelledby="drawer-upload-title">
+    <div class="drawer-header">
+      <h2 id="drawer-upload-title" class="drawer-title">Upload document</h2>
+      <button type="button" class="icon-btn" data-close-drawer aria-label="Close drawer">&times;</button>
+    </div>
+
+    <div class="drawer-body" id="upload-drawer-form-pane">
+      <form id="upload-doc-form">
+        <div class="input-group">
+          <label>File</label>
+          <div id="file-dropzone" class="dropzone" tabindex="0">
+            <input id="doc-file-input" type="file" accept=".pdf,.docx,.csv,.json" class="sr-only" required />
+            <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg>
+            <div id="dropzone-label" class="dropzone-text">Drop a file here or <span class="underline">browse</span></div>
+            <div id="dropzone-sub" class="helper-text">PDF, DOCX, CSV or JSON</div>
+          </div>
+        </div>
+
+        <div class="input-group">
+          <label for="doc-sensitivity">Sensitivity</label>
+          <select id="doc-sensitivity">
+            <option value="general">General</option>
+            <option value="confidential">Confidential</option>
+            <option value="restricted">Restricted</option>
+          </select>
+          <span class="helper-text">General / Confidential — may use cloud models. Restricted — answered only by the local model.</span>
+        </div>
+
+        <!-- DRY Access Control Component -->
+        <div class="input-group">
+          <label for="upload-dept-select">Departments</label>
+          <div id="upload-dept-chips" class="chips-list"></div>
+          <select id="upload-dept-select"></select>
+          <div id="upload-custom-dept-row" class="custom-dept-row hidden">
+            <input type="text" id="upload-dept-custom" placeholder="Enter custom department name…" />
+            <button type="button" id="upload-dept-custom-add" class="btn-secondary sm">Add</button>
+          </div>
+        </div>
+
+        <div class="input-group">
+          <div class="label-row-between">
+            <label for="upload-user-trigger">Users</label>
+            <button type="button" id="upload-select-dept-users-btn" class="link-btn">Select all in chosen departments</button>
+          </div>
+          <div id="upload-user-chips" class="selected-pane hidden"></div>
+          <div class="combo-select" id="upload-user-dropdown">
+            <button type="button" id="upload-user-trigger" class="combo-trigger" disabled>
+              <span id="upload-user-trigger-text">Select a department first…</span>
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="6 9 12 15 18 9"/></svg>
+            </button>
+            <div id="upload-user-menu" class="combo-panel hidden">
+              <div class="combo-search-wrap">
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg>
+                <input type="text" id="upload-user-search" placeholder="Search by name or ID…" autocomplete="off" />
+              </div>
+              <div id="upload-user-list" class="combo-list"></div>
+            </div>
+          </div>
+        </div>
+
+
+        <div id="upload-admin-only-warn" class="warn-note">
+          Only administrators will be able to read this document.
+        </div>
+      </form>
+    </div>
+
+    <!-- Live Ingestion Progress View -->
+    <div class="drawer-body hidden" id="upload-drawer-progress-pane">
+      <div id="upload-progress-file-meta" class="upload-file-banner mb-16"></div>
+      <div class="progress-steps-list" id="upload-progress-steps">
+        <div class="ingest-step" data-step="verify">
+          <span class="step-dot"></span>
+          <div class="ingest-step-body">
+            <div class="ingest-step-title">Verifying file integrity</div>
+            <div class="ingest-step-sub">Computing SHA-256 fingerprint &amp; checking exact duplicates</div>
+          </div>
+        </div>
+        <div class="ingest-step" data-step="extract">
+          <span class="step-dot"></span>
+          <div class="ingest-step-body">
+            <div class="ingest-step-title">Extracting text &amp; tables</div>
+            <div class="ingest-step-sub">Parsing pages, structured rows &amp; stripping repeating headers</div>
+          </div>
+        </div>
+        <div class="ingest-step" data-step="dedup">
+          <span class="step-dot"></span>
+          <div class="ingest-step-body">
+            <div class="ingest-step-title">Cross-format deduplication</div>
+            <div class="ingest-step-sub">Comparing semantic word-sets against existing vault files</div>
+          </div>
+        </div>
+        <div class="ingest-step" data-step="scan">
+          <span class="step-dot"></span>
+          <div class="ingest-step-body">
+            <div class="ingest-step-title">PII scan &amp; vector embeddings</div>
+            <div class="ingest-step-sub">Running spaCy entity inspection &amp; BGE-small embeddings</div>
+          </div>
+        </div>
+        <div class="ingest-step" data-step="commit">
+          <span class="step-dot"></span>
+          <div class="ingest-step-body">
+            <div class="ingest-step-title">Committing to vector registry</div>
+            <div class="ingest-step-sub">Writing parent pages, ChromaDB chunks &amp; ACL rules</div>
+          </div>
+        </div>
+      </div>
+      <div id="upload-final-result" class="status-banner mt-16 hidden"></div>
+    </div>
+
+    <div class="drawer-footer" id="upload-drawer-footer">
+      <button type="button" class="btn-ghost" data-close-drawer>Cancel</button>
+      <button type="submit" form="upload-doc-form" id="upload-submit-btn" class="btn-primary">Upload &amp; index</button>
+    </div>
+  </aside>
+
+  <!-- DRAWER 2: EDIT ACCESS -->
+  <aside id="drawer-acl" class="drawer hidden" role="dialog" aria-modal="true" aria-labelledby="drawer-acl-title">
+    <div class="drawer-header">
+      <div>
+        <h2 id="drawer-acl-title" class="drawer-title">Edit access</h2>
+        <div id="acl-drawer-doc-meta" class="helper-text mono mt-4"></div>
+      </div>
+      <button type="button" class="icon-btn" data-close-drawer aria-label="Close drawer">&times;</button>
+    </div>
+
+    <div class="drawer-body">
+      <div class="input-group">
+        <label for="acl-sensitivity">Sensitivity</label>
+        <select id="acl-sensitivity">
+          <option value="general">General</option>
+          <option value="confidential">Confidential</option>
+          <option value="restricted">Restricted</option>
+        </select>
+        <span class="helper-text">General / Confidential — may use cloud models. Restricted — answered only by the local model.</span>
+      </div>
+
+      <div class="input-group">
+        <label for="acl-dept-select">Departments</label>
+        <div id="acl-dept-chips" class="chips-list"></div>
+        <select id="acl-dept-select"></select>
+        <div id="acl-custom-dept-row" class="custom-dept-row hidden">
+          <input type="text" id="acl-dept-custom" placeholder="Enter custom department name…" />
+          <button type="button" id="acl-dept-custom-add" class="btn-secondary sm">Add</button>
+        </div>
+      </div>
+
+      <div class="input-group">
+        <div class="label-row-between">
+          <label for="acl-user-trigger">Users</label>
+          <button type="button" id="acl-select-dept-users-btn" class="link-btn">Select all in chosen departments</button>
+        </div>
+        <div id="acl-user-chips" class="selected-pane hidden"></div>
+        <div class="combo-select" id="acl-user-dropdown">
+          <button type="button" id="acl-user-trigger" class="combo-trigger" disabled>
+            <span id="acl-user-trigger-text">Select a department first…</span>
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="6 9 12 15 18 9"/></svg>
+          </button>
+          <div id="acl-user-menu" class="combo-panel hidden">
+            <div class="combo-search-wrap">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg>
+              <input type="text" id="acl-user-search" placeholder="Search by name or ID…" autocomplete="off" />
+            </div>
+            <div id="acl-user-list" class="combo-list"></div>
+          </div>
+        </div>
+      </div>
+
+      <div id="acl-admin-only-warn" class="warn-note">
+        Only administrators will be able to read this document.
+      </div>
+    </div>
+
+
+    <div class="drawer-footer">
+      <button type="button" class="btn-ghost" data-close-drawer>Cancel</button>
+      <button type="button" id="save-acl-btn" class="btn-primary">Save access</button>
+    </div>
+  </aside>
+
+  <!-- DRAWER 3: ADD USER -->
+  <aside id="drawer-add-user" class="drawer hidden" role="dialog" aria-modal="true" aria-labelledby="drawer-user-title">
+    <div class="drawer-header">
+      <h2 id="drawer-user-title" class="drawer-title">Add user</h2>
+      <button type="button" class="icon-btn" data-close-drawer aria-label="Close drawer">&times;</button>
+    </div>
+
+    <div class="drawer-body">
+      <form id="create-user-form" novalidate>
+        <div class="input-group">
+          <label for="emp-id-input">Employee ID *</label>
+          <input id="emp-id-input" type="text" placeholder="EMP-101" required />
+          <span class="helper-text">Use the format EMP-101</span>
+          <span class="field-error hidden" id="err-emp-id">Use the format EMP-101</span>
+        </div>
+
+        <div class="form-row-2">
+          <div class="input-group">
+            <label for="emp-fname-input">First name *</label>
+            <input id="emp-fname-input" type="text" placeholder="John" required />
+            <span class="field-error hidden" id="err-emp-fname">First name is required</span>
+          </div>
+          <div class="input-group">
+            <label for="emp-lname-input">Last name *</label>
+            <input id="emp-lname-input" type="text" placeholder="Doe" required />
+            <span class="field-error hidden" id="err-emp-lname">Last name is required</span>
+          </div>
+        </div>
+
+        <div class="input-group">
+          <label for="emp-dept-select">Department *</label>
+          <select id="emp-dept-select" required></select>
+          <input id="emp-dept-custom" type="text" class="hidden" placeholder="Enter custom department name…" />
+          <span class="field-error hidden" id="err-emp-dept">Department is required</span>
+        </div>
+
+        <div class="input-group">
+          <label for="emp-title-input">Job title *</label>
+          <input id="emp-title-input" type="text" placeholder="Engineer" required />
+          <span class="field-error hidden" id="err-emp-title">Job title is required</span>
+        </div>
+
+        <div class="input-group">
+          <label for="emp-email-input">Corporate email *</label>
+          <input id="emp-email-input" type="email" placeholder="john.doe@docsecure.com" required />
+          <span class="field-error hidden" id="err-emp-email">Enter a valid corporate email</span>
+        </div>
+
+        <div class="input-group">
+          <label for="emp-mgr-input">Reporting manager *</label>
+          <input id="emp-mgr-input" type="text" placeholder="Manager" required />
+          <span class="field-error hidden" id="err-emp-mgr">Reporting manager is required</span>
+        </div>
+
+        <div class="form-row-2">
+          <div class="input-group">
+            <label for="emp-level-select">Career level *</label>
+            <select id="emp-level-select" required>
+              <option value="CL-1">CL-1</option>
+              <option value="CL-2">CL-2</option>
+              <option value="CL-3">CL-3</option>
+              <option value="CL-4">CL-4</option>
+              <option value="CL-5">CL-5</option>
+              <option value="CL-6">CL-6</option>
+              <option value="CL-7">CL-7</option>
+              <option value="CL-8" selected>CL-8</option>
+              <option value="CL-9">CL-9</option>
+              <option value="CL-10">CL-10</option>
+              <option value="CL-11">CL-11</option>
+              <option value="CL-12">CL-12</option>
+            </select>
+          </div>
+          <div class="input-group">
+            <label for="emp-doj-input">Date of joining *</label>
+            <input id="emp-doj-input" type="text" placeholder="Select date…" readonly required />
+            <span class="field-error hidden" id="err-emp-doj">Date of joining is required</span>
+          </div>
+        </div>
+      </form>
+    </div>
+
+    <div class="drawer-footer">
+      <button type="button" class="btn-ghost" data-close-drawer>Cancel</button>
+      <button type="submit" form="create-user-form" id="create-user-submit-btn" class="btn-primary">Create user</button>
+    </div>
+  </aside>
+
+  <!-- DRAWER 4: MY RECENT ACTIVITY -->
+  <aside id="drawer-activity" class="drawer hidden" role="dialog" aria-modal="true" aria-labelledby="drawer-activity-title">
+    <div class="drawer-header">
+      <div>
+        <h2 id="drawer-activity-title" class="drawer-title">Recent activity</h2>
+        <div class="helper-text mt-4">Your last 10 queries</div>
+      </div>
+      <button type="button" class="icon-btn" data-close-drawer aria-label="Close drawer">&times;</button>
+    </div>
+    <div class="drawer-body">
+      <div id="prof-activity-empty" class="empty-inline hidden">No queries recorded yet.</div>
+      <div id="prof-activity-list" class="activity-list"></div>
+    </div>
+  </aside>
+
+  <!-- DRAWER 5: EDIT USER -->
+  <aside id="drawer-edit-user" class="drawer hidden" role="dialog" aria-modal="true" aria-labelledby="drawer-edit-user-title">
+    <div class="drawer-header">
+      <div>
+        <h2 id="drawer-edit-user-title" class="drawer-title">Edit user</h2>
+        <div id="edit-user-emp-meta" class="helper-text mono mt-4"></div>
+      </div>
+      <button type="button" class="icon-btn" data-close-drawer aria-label="Close drawer">&times;</button>
+    </div>
+
+    <div class="drawer-body">
+      <form id="edit-user-form" novalidate>
+        <div class="input-group">
+          <label for="edit-emp-id">Employee ID *</label>
+          <input id="edit-emp-id" type="text" placeholder="EMP-101" required />
+          <span class="helper-text">Use the format EMP-101</span>
+        </div>
+
+        <div class="form-row-2">
+          <div class="input-group">
+            <label for="edit-emp-fname">First name *</label>
+            <input id="edit-emp-fname" type="text" required />
+          </div>
+          <div class="input-group">
+            <label for="edit-emp-lname">Last name *</label>
+            <input id="edit-emp-lname" type="text" required />
+          </div>
+        </div>
+
+        <div class="input-group">
+          <label for="edit-emp-dept-select">Department *</label>
+          <select id="edit-emp-dept-select" required></select>
+          <input id="edit-emp-dept-custom" type="text" class="hidden" placeholder="Enter custom department name…" />
+        </div>
+
+        <div class="input-group">
+          <label for="edit-emp-title">Job title *</label>
+          <input id="edit-emp-title" type="text" required />
+        </div>
+
+        <div class="input-group">
+          <label for="edit-emp-email">Mail *</label>
+          <input id="edit-emp-email" type="email" required />
+        </div>
+
+        <div class="input-group">
+          <label for="edit-emp-mgr">Reporting manager *</label>
+          <input id="edit-emp-mgr" type="text" required />
+        </div>
+
+        <div class="form-row-2">
+          <div class="input-group">
+            <label for="edit-emp-level">Career level *</label>
+            <select id="edit-emp-level" required>
+              <option value="CL-1">CL-1</option>
+              <option value="CL-2">CL-2</option>
+              <option value="CL-3">CL-3</option>
+              <option value="CL-4">CL-4</option>
+              <option value="CL-5">CL-5</option>
+              <option value="CL-6">CL-6</option>
+              <option value="CL-7">CL-7</option>
+              <option value="CL-8">CL-8</option>
+              <option value="CL-9">CL-9</option>
+              <option value="CL-10">CL-10</option>
+              <option value="CL-11">CL-11</option>
+              <option value="CL-12">CL-12</option>
+            </select>
+          </div>
+          <div class="input-group">
+            <label for="edit-emp-doj">Date of joining *</label>
+            <input id="edit-emp-doj" type="text" placeholder="Select date…" readonly required />
+          </div>
+        </div>
+      </form>
+    </div>
+
+    <div class="drawer-footer">
+      <button type="button" id="reset-sat-btn" class="btn-danger mr-auto">Reset SAT</button>
+      <button type="button" class="btn-ghost" data-close-drawer>Cancel</button>
+      <button type="submit" form="edit-user-form" id="edit-user-submit-btn" class="btn-primary">Save changes</button>
+    </div>
+  </aside>
+
+  <!-- ==========================================
+       MODALS: CONFIRMATION & TOKEN CREATED
+       ========================================== -->
+  <div id="modal-backdrop" class="backdrop hidden"></div>
+
+  <!-- Confirm Dialog -->
+  <div id="confirm-dialog" class="modal-dialog hidden" role="alertdialog" aria-modal="true" aria-labelledby="confirm-title" aria-describedby="confirm-desc">
+    <h3 id="confirm-title" class="modal-title">Confirm action</h3>
+    <p id="confirm-desc" class="modal-desc">Are you sure you want to proceed?</p>
+    <div class="modal-actions">
+      <button type="button" id="confirm-cancel-btn" class="btn-ghost">Cancel</button>
+      <button type="button" id="confirm-ok-btn" class="btn-danger-solid">Delete</button>
+    </div>
+  </div>
+
+  <!-- Rename Dialog -->
+  <div id="rename-dialog" class="modal-dialog hidden" role="dialog" aria-modal="true" aria-labelledby="rename-title">
+    <h3 id="rename-title" class="modal-title">Rename file</h3>
+    <form id="rename-form">
+      <div class="input-group mt-12">
+        <label for="rename-input">File name</label>
+        <div class="rename-input-group">
+          <input id="rename-input" type="text" maxlength="140" autocomplete="off" required />
+          <span id="rename-ext-badge" class="rename-ext-badge mono hidden"></span>
+        </div>
+      </div>
+      <div class="modal-actions">
+        <button type="button" id="rename-cancel-btn" class="btn-ghost">Cancel</button>
+        <button type="submit" id="rename-submit-btn" class="btn-primary">Save</button>
+      </div>
+    </form>
+  </div>
+
+  <!-- Properties Dialog -->
+  <div id="props-dialog" class="modal-dialog hidden" role="dialog" aria-modal="true" aria-labelledby="props-title">
+    <h3 id="props-title" class="modal-title">Properties</h3>
+    <dl id="props-list" class="props-grid"></dl>
+    <div class="modal-actions">
+      <button type="button" id="props-close-btn" class="btn-primary">Close</button>
+    </div>
+  </div>
+
+
+  <!-- User Created Token Modal -->
+  <div id="token-modal" class="modal-dialog hidden" role="dialog" aria-modal="true" aria-labelledby="token-modal-title">
+    <h3 id="token-modal-title" class="modal-title">User created</h3>
+    <p class="modal-desc">Share this Secure Access Token (SAT) securely with the user. It will not be shown in full again.</p>
+    <div class="token-modal-box">
+      <code id="modal-sat-value" class="mono"></code>
+      <button type="button" id="modal-copy-sat-btn" class="btn-secondary sm">Copy token</button>
+    </div>
+    <div class="modal-actions">
+      <button type="button" id="token-modal-close-btn" class="btn-primary">Done</button>
+    </div>
+  </div>
+
+  <script src="/static/js/charts.js?v=17"></script>
+  <script src="/static/js/core.js?v=3"></script>
+  <script src="/static/js/ai.js?v=2"></script>
+  <script src="/static/js/vault.js?v=1"></script>
+  <script src="/static/js/admin.js?v=1"></script>
+  <script src="/static/js/app.js?v=35"></script>
+</body>
+</html>

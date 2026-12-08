@@ -1,291 +1,68 @@
 import os
+import io
 import re
 import csv
 import json
 import uuid
-import time
 import faiss
+import pymupdf
+import spacy
 import pickle
 import hashlib
-import sqlite3
 import shutil
 import tempfile
 import threading
+import time
+import unicodedata
 import numpy as np
+import calendar
+from datetime import datetime, timezone, timedelta
+from zoneinfo import ZoneInfo
+from collections import Counter
 from contextlib import asynccontextmanager
-from typing import Optional, List
-
+from typing import Optional
 from fastapi import FastAPI, UploadFile, File, HTTPException, Path, BackgroundTasks, Header, Form
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import StreamingResponse, FileResponse
+from fastapi.staticfiles import StaticFiles
+from fastapi.concurrency import run_in_threadpool
 from pydantic import BaseModel
-from langchain_community.document_loaders import PyPDFLoader
 from langchain_text_splitters import RecursiveCharacterTextSplitter
 from langchain_core.documents import Document
 from langchain_community.embeddings.fastembed import FastEmbedEmbeddings
-from langchain_core.prompts import ChatPromptTemplate
 from langchain_chroma import Chroma
-from langchain_ollama import ChatOllama
 from flashrank import Ranker, RerankRequest
 import docx as python_docx
 
+from config import (
+    APP_NAME, APP_TAGLINE, APP_VERSION,
+    DATA_DIR, CHROMA_DIR, FAISS_DIM, FAISS_INDEX_FILE, FAISS_TEXTS_FILE, STORAGE_QUOTA_MB,
+    GROQ_API_KEY, GEMINI_API_KEY, OPENROUTER_API_KEY, LOCAL_OLLAMA_MODEL,
+    EXACT_THRESHOLD, CROSS_FORMAT_THRESHOLD, UPDATE_THRESHOLD, CONTAINMENT_THRESHOLD,
+    SOURCE_TYPE_LABELS, route_query_to_sources, is_sensitive_query, generate_with_cascade,
+)
+from database import (
+    init_database, close_database,
+    db_fetchone, db_fetchall, db_execute, db_executemany,
+    require_auth, require_admin, employee_has_doc_access,
+    strip_sat_from_documents, replace_sat_in_documents, log_audit,
+)
 
-DB_FILE = "document_store.db"
-db_lock = threading.Lock()
-conn    = sqlite3.connect(DB_FILE, check_same_thread=False)
-_cur    = conn.cursor()
+init_database()
 
-_cur.execute("""
-    CREATE TABLE IF NOT EXISTS users (
-        user_id           TEXT PRIMARY KEY,
-        emp_id            TEXT UNIQUE,
-        first_name        TEXT,
-        last_name         TEXT,
-        department        TEXT,
-        job_title         TEXT,
-        email             TEXT,
-        reporting_manager TEXT,
-        role              TEXT DEFAULT 'employee',
-        sat_token         TEXT UNIQUE
-    )
-""")
-conn.commit()
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+STATIC_DIR = os.path.join(BASE_DIR, "static")
+TEMPLATE_FILE = os.path.join(BASE_DIR, "templates", "index.html")
 
-_cur.execute("""
-    CREATE TABLE IF NOT EXISTS documents_registry (
-        doc_id             TEXT PRIMARY KEY,
-        filename           TEXT,
-        file_format        TEXT,
-        source_type        TEXT DEFAULT 'document',
-        total_pages        INTEGER,
-        upload_time        DATETIME DEFAULT CURRENT_TIMESTAMP,
-        file_hash          TEXT,
-        text_hash          TEXT,
-        word_set           TEXT,
-        sensitivity        TEXT DEFAULT 'general',
-        allowed_employees  TEXT DEFAULT ''
-    )
-""")
-conn.commit()
-
-_cur.execute("""
-    CREATE TABLE IF NOT EXISTS query_audit (
-        audit_id       TEXT PRIMARY KEY,
-        user_id        TEXT,
-        emp_id         TEXT,
-        full_name      TEXT,
-        role           TEXT,
-        department     TEXT,
-        question       TEXT,
-        answer_summary TEXT,
-        sources_used   TEXT,
-        timestamp      DATETIME DEFAULT CURRENT_TIMESTAMP,
-        access_denied  INTEGER DEFAULT 0
-    )
-""")
-conn.commit()
-
-_cur.execute("""
-    CREATE TABLE IF NOT EXISTS parent_pages (
-        id           TEXT PRIMARY KEY,
-        text_content TEXT
-    )
-""")
-conn.commit()
-
-_doc_cols = [r[1] for r in _cur.execute("PRAGMA table_info(documents_registry)").fetchall()]
-for _col in ["file_hash", "text_hash", "word_set", "file_format", "source_type", "sensitivity", "allowed_employees"]:
-    if _col not in _doc_cols:
-        _cur.execute(f"ALTER TABLE documents_registry ADD COLUMN {_col} TEXT")
-        conn.commit()
-
-_user_cols = [r[1] for r in _cur.execute("PRAGMA table_info(users)").fetchall()]
-for _col in ["emp_id", "first_name", "last_name", "department", "job_title", "email", "reporting_manager", "sat_token"]:
-    if _col not in _user_cols:
-        _cur.execute(f"ALTER TABLE users ADD COLUMN {_col} TEXT")
-        conn.commit()
-
-_cur.execute("""
-    UPDATE documents_registry
-    SET file_format = CASE
-        WHEN lower(filename) LIKE '%.pdf'  THEN 'pdf'
-        WHEN lower(filename) LIKE '%.docx' THEN 'docx'
-        WHEN lower(filename) LIKE '%.csv'  THEN 'csv'
-        WHEN lower(filename) LIKE '%.json' THEN 'json'
-        ELSE 'unknown'
-    END
-    WHERE file_format IS NULL
-""")
-conn.commit()
-
-_cur.execute("""
-    CREATE UNIQUE INDEX IF NOT EXISTS idx_file_hash
-    ON documents_registry(file_hash) WHERE file_hash IS NOT NULL
-""")
-_cur.execute("""
-    CREATE UNIQUE INDEX IF NOT EXISTS idx_text_hash
-    ON documents_registry(text_hash) WHERE text_hash IS NOT NULL
-""")
-conn.commit()
-
-_stale = _cur.execute("SELECT doc_id FROM documents_registry WHERE word_set IS NULL").fetchall()
-if _stale:
-    print(f"Backfilling word_set for {len(_stale)} document(s)...")
-    for (did,) in _stale:
-        rows = _cur.execute(
-            "SELECT text_content FROM parent_pages WHERE id LIKE ?", (f"{did}_%",)
-        ).fetchall()
-        if rows:
-            txt  = " ".join(r[0] for r in rows if r[0])
-            wset = ",".join(sorted(set(re.findall(r'[a-z]{3,}', txt.lower()))))
-            _cur.execute("UPDATE documents_registry SET word_set=? WHERE doc_id=?", (wset, did))
-    conn.commit()
-
-_admin_check = _cur.execute("SELECT COUNT(*) FROM users WHERE role='admin'").fetchone()[0]
-ADMIN_SAT    = os.environ.get("ADMIN_SAT_TOKEN", "")
-
-if _admin_check == 0:
-    if not ADMIN_SAT:
-        ADMIN_SAT = f"sat-admin-{uuid.uuid4().hex[:20]}"
-    _cur.execute(
-        "INSERT INTO users (user_id, emp_id, first_name, last_name, department, reporting_manager, role, sat_token) "
-        "VALUES (?,?,?,?,?,?,?,?)",
-        (str(uuid.uuid4()), "EMP-ADMIN-001", "Super", "Admin", "IT", "N/A", "admin", ADMIN_SAT),
-    )
-    conn.commit()
-    print(f"\n{'='*55}")
-    print(f"  ADMIN ACCOUNT CREATED")
-    print(f"  SAT Token : {ADMIN_SAT}")
-    print(f"  Keep this safe. Set ADMIN_SAT_TOKEN env var to reuse.")
-    print(f"{'='*55}\n")
-else:
-    if ADMIN_SAT:
-        _cur.execute("UPDATE users SET sat_token=? WHERE role='admin'", (ADMIN_SAT,))
-        conn.commit()
-
-_cur.close()
-
-
-SENSITIVE_KEYWORDS = [
-    "salary", "payroll", "termination", "legal dispute", "lawsuit",
-    "password", "credentials", "pii", "ssn", "classified",
-    "acquisition", "merger", "layoff", "insider",
-]
-
-SOURCE_TYPE_LABELS = ["document", "csv", "json_log", "audit", "report"]
-
-QUERY_ROUTING_KEYWORDS = {
-    "json_log": ["log", "alert", "event", "incident", "error", "warning", "trace"],
-    "csv":      ["table", "row", "column", "dataset", "spreadsheet", "numbers", "figures", "data"],
-    "audit":    ["compliance", "regulation", "policy violation", "access record", "who accessed"],
-    "report":   ["report", "summary", "analysis", "findings", "recommendation", "technical"],
-}
-
-
-def db_fetchone(sql, params=()):
-    with db_lock:
-        c = conn.cursor()
-        c.execute(sql, params)
-        return c.fetchone()
-
-def db_fetchall(sql, params=()):
-    with db_lock:
-        c = conn.cursor()
-        c.execute(sql, params)
-        return c.fetchall()
-
-def db_execute(sql, params=()):
-    with db_lock:
-        c = conn.cursor()
-        c.execute(sql, params)
-        conn.commit()
-
-def db_executemany(sql, records):
-    with db_lock:
-        c = conn.cursor()
-        c.executemany(sql, records)
-        conn.commit()
-
-
-def make_user_dict(row) -> dict:
-    return {
-        "user_id":           row[0],
-        "emp_id":            row[1],
-        "first_name":        row[2],
-        "last_name":         row[3],
-        "full_name":         f"{row[2]} {row[3]}",
-        "department":        row[4],
-        "reporting_manager": row[5],
-        "role":              row[6],
-    }
-
-def get_user_from_sat(sat: str):
-    if not sat or not sat.strip():
-        return None
-    row = db_fetchone(
-        "SELECT user_id, emp_id, first_name, last_name, department, reporting_manager, role "
-        "FROM users WHERE sat_token=?",
-        (sat.strip(),),
-    )
-    return make_user_dict(row) if row else None
-
-def require_admin(sat: str):
-    user = get_user_from_sat(sat)
-    if not user:
-        raise HTTPException(401, "A valid SAT token is required. Pass it as the X-Sat-Token header.")
-    if user["role"] != "admin":
-        raise HTTPException(403, "This action is restricted to the Super Admin only.")
-    return user
-
-def require_auth(sat: str):
-    user = get_user_from_sat(sat)
-    if not user:
-        raise HTTPException(401, "A valid SAT token is required. Pass it as the X-Sat-Token header.")
-    return user
-
-def employee_has_doc_access(user: dict, allowed_employees_csv: str) -> bool:
-    if user["role"] == "admin":
-        return True
-    if not allowed_employees_csv or not allowed_employees_csv.strip():
-        return False
-    allowed  = [t.strip() for t in allowed_employees_csv.split(",") if t.strip()]
-    user_sat = db_fetchone("SELECT sat_token FROM users WHERE user_id=?", (user["user_id"],))
-    if not user_sat:
-        return False
-    return user_sat[0] in allowed
-
-def is_sensitive_query(question: str) -> bool:
-    return any(kw in question.lower() for kw in SENSITIVE_KEYWORDS)
-
-def log_audit(user: dict, question: str, answer_summary: str, sources: list, access_denied: bool = False):
-    try:
-        db_execute(
-            "INSERT INTO query_audit "
-            "(audit_id, user_id, emp_id, full_name, role, department, question, answer_summary, sources_used, access_denied) "
-            "VALUES (?,?,?,?,?,?,?,?,?,?)",
-            (
-                str(uuid.uuid4()),
-                user.get("user_id",    "unknown"),
-                user.get("emp_id",     "unknown"),
-                user.get("full_name",  "unknown"),
-                user.get("role",       "unknown"),
-                user.get("department", "unknown"),
-                question,
-                answer_summary[:200] if answer_summary else "",
-                json.dumps(sources),
-                1 if access_denied else 0,
-            ),
-        )
-    except Exception as e:
-        print(f"Audit log write failed: {e}")
-
-def strip_sat_from_documents(sat_token: str):
-    rows = db_fetchall(
-        "SELECT doc_id, allowed_employees FROM documents_registry WHERE allowed_employees LIKE ?",
-        (f"%{sat_token}%",),
-    )
-    for doc_id, allowed_csv in rows:
-        updated = ",".join(t.strip() for t in allowed_csv.split(",") if t.strip() and t.strip() != sat_token)
-        db_execute("UPDATE documents_registry SET allowed_employees=? WHERE doc_id=?", (updated, doc_id))
-
+# ==========================================
+# NLP, EMBEDDINGS & VECTOR ENGINES
+# ==========================================
+print("Loading spaCy NLP model...")
+try:
+    nlp = spacy.load("en_core_web_sm")
+except OSError:
+    print("Warning: en_core_web_sm missing. Run: python -m spacy download en_core_web_sm")
+    nlp = spacy.blank("en")
 
 print("Loading FastEmbed (BAAI/bge-small-en-v1.5)...")
 embedder = FastEmbedEmbeddings(model_name="BAAI/bge-small-en-v1.5", threads=2)
@@ -293,62 +70,64 @@ embedder = FastEmbedEmbeddings(model_name="BAAI/bge-small-en-v1.5", threads=2)
 print("Loading FlashRank reranker...")
 ranker = Ranker()
 
-SYSTEM_THREADS = int(os.environ.get("AEGISMIND_THREADS", 4))
-
-print("Connecting to Phi-3.5 via Ollama...")
-llm = ChatOllama(model="phi3.5:latest", temperature=0.2, num_ctx=2048, num_thread=SYSTEM_THREADS)
-
-CHROMA_DIR = "chroma_db"
-
 CHROMA_COLLECTIONS: dict[str, Chroma] = {
-    "pdf":      Chroma(persist_directory=CHROMA_DIR, collection_name="pdf_docs",  embedding_function=embedder),
-    "docx":     Chroma(persist_directory=CHROMA_DIR, collection_name="docx_docs", embedding_function=embedder),
-    "csv":      Chroma(persist_directory=CHROMA_DIR, collection_name="csv_data",  embedding_function=embedder),
-    "json_log": Chroma(persist_directory=CHROMA_DIR, collection_name="json_logs", embedding_function=embedder),
-    "report":   Chroma(persist_directory=CHROMA_DIR, collection_name="reports",   embedding_function=embedder),
+    "documents": Chroma(persist_directory=CHROMA_DIR, collection_name="unstructured_docs", embedding_function=embedder),
+    "csv":       Chroma(persist_directory=CHROMA_DIR, collection_name="csv_data",          embedding_function=embedder),
+    "json_log":  Chroma(persist_directory=CHROMA_DIR, collection_name="json_logs",         embedding_function=embedder),
+    "report":    Chroma(persist_directory=CHROMA_DIR, collection_name="reports",           embedding_function=embedder),
 }
 
 SOURCE_TYPE_TO_COLLECTION = {
+    "document": "documents",
+    "report":   "report",
+    "csv":      "csv",
     "json_log": "json_log",
     "audit":    "json_log",
-    "csv":      "csv",
-    "report":   "report",
-    "document": "pdf",
 }
 
 FORMAT_TO_COLLECTION = {
+    "pdf":  "documents",
+    "docx": "documents",
     "csv":  "csv",
     "json": "json_log",
-    "docx": "docx",
-    "pdf":  "pdf",
 }
 
+
 def get_chroma(fmt: str, source_type: str = "document") -> Chroma:
-    key = SOURCE_TYPE_TO_COLLECTION.get(source_type) or FORMAT_TO_COLLECTION.get(fmt, "pdf")
+    key = SOURCE_TYPE_TO_COLLECTION.get(source_type) or FORMAT_TO_COLLECTION.get(fmt, "documents")
     return CHROMA_COLLECTIONS[key]
 
-def route_query_to_sources(question: str) -> List[str]:
-    q_lower = question.lower()
-    matched = [st for st, kws in QUERY_ROUTING_KEYWORDS.items() if any(kw in q_lower for kw in kws)]
-    return matched if matched else ["document", "report"]
 
-
-FAISS_DIM        = 384
-FAISS_INDEX_FILE = "faiss_cache.index"
-FAISS_TEXTS_FILE = "cache_texts.pkl"
-cache_lock       = threading.Lock()
-
+# ==========================================
+# FAISS SEMANTIC CACHE
+# ==========================================
+cache_lock = threading.Lock()
 if os.path.exists(FAISS_INDEX_FILE) and os.path.exists(FAISS_TEXTS_FILE):
-    print("Loading FAISS semantic cache...")
     faiss_index = faiss.read_index(FAISS_INDEX_FILE)
     with open(FAISS_TEXTS_FILE, "rb") as f:
         cache_texts = pickle.load(f)
-    print(f"  {faiss_index.ntotal} cached answers loaded.")
 else:
     faiss_index = faiss.IndexFlatL2(FAISS_DIM)
     cache_texts = {}
 
 
+def _clear_cache_internal():
+    global faiss_index, cache_texts
+    with cache_lock:
+        faiss_index = faiss.IndexFlatL2(FAISS_DIM)
+        cache_texts = {}
+
+def _persist_cache_async():
+    def _save():
+        with cache_lock:
+            faiss.write_index(faiss_index, FAISS_INDEX_FILE)
+            with open(FAISS_TEXTS_FILE, "wb") as f:
+                pickle.dump(cache_texts, f)
+    threading.Thread(target=_save, daemon=True).start()
+
+# ==========================================
+# PARSING, DEDUP & SPACY HELPERS
+# ==========================================
 def compute_file_hash(path: str) -> str:
     h = hashlib.sha256()
     with open(path, "rb") as f:
@@ -356,17 +135,151 @@ def compute_file_hash(path: str) -> str:
             h.update(block)
     return h.hexdigest()
 
+
 def extract_clean_words(pages) -> set:
     combined = " ".join(p.page_content for p in pages if p.page_content)
+    combined = unicodedata.normalize("NFKC", combined)
+    combined = re.sub(r'-\s*\n\s*', '', combined)
     return set(re.findall(r'[a-z]{3,}', combined.lower()))
+
+
+def clean_page_noise(text: str) -> str:
+    """Removes broken PDF table pipes, excess spaces, and duplicate lines without altering meaning."""
+    lines = []
+    seen = set()
+    for raw_line in text.splitlines():
+        line = re.sub(r'(?:\s*\|\s*){2,}', ' | ', raw_line)
+        line = re.sub(r'[ \t]{2,}', ' ', line).strip(" |\t")
+        if len(line) < 2:
+            continue
+        sig = re.sub(r'\W+', '', line.lower())
+        if len(sig) > 25 and sig in seen:
+            continue
+        if len(sig) > 25:
+            seen.add(sig)
+        lines.append(line)
+    return "\n".join(lines)
+
+
+def strip_repeating_lines(pages):
+    if len(pages) >= 3:
+        norm = lambda l: re.sub(r'\d+', '#', l.strip().lower())
+        cnt = Counter(
+            n for p in pages
+            for n in {norm(l) for l in p.page_content.splitlines() if l.strip()}
+        )
+        bad = {n for n, c in cnt.items() if c >= len(pages) * 0.5}
+        for p in pages:
+            p.page_content = "\n".join(
+                l for l in p.page_content.splitlines() if norm(l) not in bad
+            )
+    for p in pages:
+        p.page_content = clean_page_noise(p.page_content)
+    return pages
+
+
+BROAD_QUERY_TERMS = {
+    "all", "types", "type", "list", "categories", "category", "explain",
+    "compare", "difference", "differences", "summary", "summarize", "steps",
+    "overview", "kinds", "classification", "models", "layers", "protocols",
+}
+
+
+def compress_page_for_query(page_text: str, question: str, q_entities: set, max_chars: int = 2400) -> str:
+    """
+    Safe NLP extractive pruning: keeps high-signal sentences + 1 neighbor sentence
+    in original reading order so grammar/negations stay 100% intact while cutting noise.
+    """
+    cleaned = clean_page_noise(page_text)
+    if len(cleaned) <= max_chars:
+        return cleaned
+
+    doc = nlp(cleaned[:12000])
+    sents = [s.text.strip() for s in doc.sents if len(s.text.strip()) >= 12]
+    if len(sents) <= 4:
+        return cleaned[:max_chars]
+
+    q_tokens = {
+        t.lemma_.lower() for t in nlp(question)
+        if not t.is_stop and not t.is_punct and len(t.text) > 2
+    }
+
+    scored = []
+    for idx, s in enumerate(sents):
+        s_low = s.lower()
+        ent_hits = sum(1 for e in q_entities if e in s_low)
+        tok_hits = sum(1 for tok in q_tokens if tok in s_low)
+        is_heading = len(s) < 90 and (s.endswith(":") or s.istitle() or s.isupper())
+        score = (ent_hits * 3.0) + (tok_hits * 1.5) + (1.2 if is_heading else 0.0)
+        scored.append((score, idx))
+
+    scored.sort(key=lambda x: x[0], reverse=True)
+    keep_indices = set()
+    budget = 0
+
+    for score, idx in scored:
+        if score <= 0 and keep_indices:
+            break
+        for neighbor in (idx - 1, idx, idx + 1):
+            if 0 <= neighbor < len(sents) and neighbor not in keep_indices:
+                added_len = len(sents[neighbor]) + 1
+                if budget + added_len <= max_chars:
+                    keep_indices.add(neighbor)
+                    budget += added_len
+        if budget >= max_chars * 0.9:
+            break
+
+    if not keep_indices:
+        return cleaned[:max_chars]
+    return "\n".join(sents[i] for i in sorted(keep_indices))
+
 
 def compute_text_hash(word_set: set) -> str:
     return hashlib.sha256(" ".join(sorted(word_set)).encode()).hexdigest()
+
 
 def jaccard_similarity(a: set, b: set) -> float:
     if not a or not b:
         return 0.0
     return len(a & b) / len(a | b)
+
+
+def scan_pii_with_spacy(pages) -> str:
+    sample = " ".join(p.page_content for p in pages[:5])[:12000]
+    findings = set()
+    if re.search(r'[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}', sample):
+        findings.add("EMAIL")
+    if re.search(r'\b(?:\+91[\-\s]?)?[6-9]\d{9}\b|\b\d{3}-\d{2}-\d{4}\b', sample):
+        findings.add("PHONE/ID")
+    if "ents" in nlp.pipe_names:
+        doc = nlp(sample[:6000])
+        findings.update(ent.label_ for ent in doc.ents if ent.label_ in {"PERSON", "ORG", "MONEY"})
+    return ",".join(sorted(findings))
+
+
+def extract_query_entities(question: str) -> set:
+    entities = {w.lower() for w in re.findall(r'\b[A-Z][a-zA-Z0-9_-]{2,}\b', question)}
+    if "ents" in nlp.pipe_names:
+        doc = nlp(question)
+        entities.update(ent.text.lower().strip() for ent in doc.ents)
+    return entities
+
+
+def load_pdf_pages_pymupdf(path: str) -> list:
+    doc = pymupdf.open(path)
+    pages = []
+    has_images = False
+    for page in doc:
+        txt = page.get_text("text").strip()
+        if txt:
+            pages.append(Document(page_content=txt))
+        elif page.get_images():
+            has_images = True
+    doc.close()
+    if not pages and has_images:
+        raise ValueError("Scanned image-only PDF detected. Upload a text-searchable PDF.")
+    return strip_repeating_lines(pages)
+
 
 def load_docx_pages(path: str) -> list:
     doc        = python_docx.Document(path)
@@ -378,17 +291,16 @@ def load_docx_pages(path: str) -> list:
                 paragraphs.append(row_text)
     if not paragraphs:
         return []
-    pages = []
-    for i in range(0, len(paragraphs), 50):
-        chunk = "\n".join(paragraphs[i:i + 50])
-        if chunk.strip():
-            pages.append(Document(page_content=chunk))
-    return pages
+    return [
+        Document(page_content="\n".join(paragraphs[i:i + 50]))
+        for i in range(0, len(paragraphs), 50)
+        if "\n".join(paragraphs[i:i + 50]).strip()
+    ]
+
 
 def load_csv_pages(path: str) -> list:
     with open(path, "r", encoding="utf-8", errors="replace") as f:
-        reader = csv.DictReader(f)
-        rows   = list(reader)
+        rows = list(csv.DictReader(f))
     if not rows:
         return []
     headers = list(rows[0].keys())
@@ -401,18 +313,20 @@ def load_csv_pages(path: str) -> list:
             pages.append(Document(page_content=text))
     return pages
 
+
 def load_json_pages(path: str) -> list:
     with open(path, "r", encoding="utf-8", errors="replace") as f:
         data = json.load(f)
-    pages = []
     if isinstance(data, list):
-        for i in range(0, len(data), 20):
-            text = json.dumps(data[i:i + 20], indent=2)
-            if text.strip():
-                pages.append(Document(page_content=text))
-    elif isinstance(data, dict):
-        pages.append(Document(page_content=json.dumps(data, indent=2)))
-    return pages
+        return [
+            Document(page_content=json.dumps(data[i:i + 20], indent=2))
+            for i in range(0, len(data), 20)
+            if data[i:i + 20]
+        ]
+    if isinstance(data, dict):
+        return [Document(page_content=json.dumps(data, indent=2))]
+    return []
+
 
 def _normalize_rerank_result(result) -> dict:
     if isinstance(result, dict):
@@ -423,23 +337,26 @@ def _normalize_rerank_result(result) -> dict:
         "meta":  getattr(result, "meta",  getattr(result, "metadata", {})),
     }
 
+
 def compute_confidence(reranked_chunks: list) -> dict:
     if not reranked_chunks:
         return {"score": 0.0, "label": "low", "note": "No relevant chunks found."}
-    top_score   = reranked_chunks[0].get("score", 0.0)
+    raw_score   = float(reranked_chunks[0].get("score", 0.0))
+    top_score   = min(0.99, max(0.0, raw_score))
     num_sources = len(set(c.get("meta", {}).get("doc_id", "") for c in reranked_chunks))
-    if top_score >= 0.75 and num_sources >= 2:
+    if top_score >= 0.75:
         label = "high"
     elif top_score >= 0.45:
         label = "medium"
     else:
         label = "low"
     return {
-        "score":        round(float(top_score), 3),
+        "score":        round(top_score, 2),
         "label":        label,
         "sources_used": num_sources,
         "note":         f"Top reranker score {top_score:.2f} across {num_sources} source(s).",
     }
+
 
 def _delete_document(doc_id: str, fmt: str, source_type: str = "document"):
     db_execute("DELETE FROM documents_registry WHERE doc_id=?", (doc_id,))
@@ -450,16 +367,13 @@ def _delete_document(doc_id: str, fmt: str, source_type: str = "document"):
         if existing_ids:
             chroma.delete(ids=existing_ids)
     except Exception as e:
-        print(f"Warning: ChromaDB delete for doc_id={doc_id}: {e}")
+        print(f"Warning: ChromaDB delete failed for doc_id={doc_id}: {e}")
     _clear_cache_internal()
 
-def _clear_cache_internal():
-    global faiss_index, cache_texts
-    with cache_lock:
-        faiss_index = faiss.IndexFlatL2(FAISS_DIM)
-        cache_texts = {}
 
-
+# ==========================================
+# FASTAPI LIFESPAN & SCHEMAS
+# ==========================================
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     yield
@@ -467,61 +381,28 @@ async def lifespan(app: FastAPI):
         faiss.write_index(faiss_index, FAISS_INDEX_FILE)
         with open(FAISS_TEXTS_FILE, "wb") as f:
             pickle.dump(cache_texts, f)
-    conn.commit()
-    conn.close()
+    close_database()
 
 
 app = FastAPI(
-    title="AegisMind AI (RAG)",
-    version="1.0",
-    description="""
-A production-grade, secure, context-aware RAG pipeline for enterprise data.
-
-**Auth:** Every endpoint requires an `X-Sat-Token` header (Secure Access Token).
-
-**Two roles exist:**
-- `admin` — full access: create/delete users, upload docs, assign ACL, delete docs, view audit logs.
-- `employee` — can only query documents explicitly assigned to them by the admin.
-
-**Document access is per-employee (ACL-based).** Admin picks which employees
-can see each document at upload time. Employees see nothing else.
-
-**All queries are audit-logged** with employee ID, name, department, and sources accessed.
-""",
+    title=f"{APP_NAME} Enterprise RAG API",
+    version=APP_VERSION,
+    description=f"{APP_TAGLINE} — Zero-Trust Enterprise Document Intelligence.",
     lifespan=lifespan,
 )
 
-
-rag_prompt = ChatPromptTemplate.from_template("""
-You are a secure enterprise AI assistant. Answer using ONLY the information in the context provided.
-Your primary goal is to add value by explaining the core essence of the context in clear, simple, and professional prose. Do not just copy-paste the text verbatim; synthesize it so it is easily digestible for the employee.
-
-Strictly follow these execution constraints to optimize speed and clarity:
-1. Focus entirely on simplifying and explaining the technical concepts using only the facts provided.
-2. Do NOT add conversational fillers, unnecessary meta-commentary, or textbook conclusions (e.g., do NOT write "Therefore, balancing...", "In conclusion...", "This concept is crucial because..."). Get straight to the explanation.
-3. Strictly no system IDs, hashes, or technical brackets like [doc_id] inside your text.
-
-CONTEXT (retrieved from authorized enterprise data sources):
-{context}
-
-EMPLOYEE QUESTION:
-{question}
-
-ANSWER (clear, easily digestible explanation, strictly grounded in the provided facts):""")
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["http://127.0.0.1:8000", "http://localhost:8000"],
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
 
 
 class QueryRequest(BaseModel):
     question: str
     doc_id:   Optional[str] = None
-
-    model_config = {
-        "json_schema_extra": {
-            "example": {
-                "question": "What are the Q3 compliance requirements?",
-                "doc_id":   "",
-            }
-        }
-    }
+    mode:     Optional[str] = "turbo"  # "turbo" or "local"
 
 
 class CreateUserRequest(BaseModel):
@@ -532,25 +413,23 @@ class CreateUserRequest(BaseModel):
     job_title:         str
     email:             str
     reporting_manager: str
-
-    model_config = {
-        "json_schema_extra": {
-            "example": {
-                "emp_id":            "EMP-042",
-                "first_name":        "Rahul",
-                "last_name":         "Sharma",
-                "department":        "Finance",
-                "job_title":         "AI Engineer",
-                "email":             "rahul.sharma@aegismindai.com",
-                "reporting_manager": "Priya Mehta",
-            }
-        }
-    }
+    career_level:      str = "CL-8"
+    date_of_joining:   str = ""
 
 
-EXACT_THRESHOLD  = 0.97
-UPDATE_THRESHOLD = 0.50
-JOB_STORE        = {}
+class UpdateUserRequest(BaseModel):
+    emp_id:            str
+    first_name:        str
+    last_name:         str
+    department:        str
+    job_title:         str
+    email:             str
+    reporting_manager: str
+    career_level:      str = "CL-8"
+    date_of_joining:   str = ""
+
+
+JOB_STORE = {}
 
 
 def process_document_bg(
@@ -561,20 +440,23 @@ def process_document_bg(
     source_type: str,
     sensitivity: str,
     allowed_employee_sats: str,
+    allowed_departments: str,
+    uploaded_by: str = "Admin",
 ):
     try:
         doc_id = str(uuid.uuid4())
-        JOB_STORE[job_id]["message"] = "Analyzing file..."
+        file_size = os.path.getsize(tmp_path) if os.path.exists(tmp_path) else 0
+        JOB_STORE[job_id]["message"] = "Verifying file integrity..."
 
         fhash    = compute_file_hash(tmp_path)
         existing = db_fetchone("SELECT doc_id, filename FROM documents_registry WHERE file_hash=?", (fhash,))
         if existing:
-            JOB_STORE[job_id] = {"status": "failed", "message": f"This file already exists as '{existing[1]}' (id: {existing[0]})."}
+            JOB_STORE[job_id] = {"status": "failed", "message": f"Denied: Exact file already exists as '{existing[1]}'."}
             return
 
-        JOB_STORE[job_id]["message"] = "Extracting text..."
+        JOB_STORE[job_id]["message"] = "Extracting document text..."
         if fmt == "pdf":
-            pages = PyPDFLoader(tmp_path).load()
+            pages = load_pdf_pages_pymupdf(tmp_path)
         elif fmt == "docx":
             pages = load_docx_pages(tmp_path)
         elif fmt == "csv":
@@ -585,38 +467,54 @@ def process_document_bg(
             pages = []
 
         if not pages:
-            JOB_STORE[job_id] = {"status": "failed", "message": "Document has no readable text."}
+            JOB_STORE[job_id] = {"status": "failed", "message": "Document contains no readable text."}
             return
 
-        JOB_STORE[job_id]["message"] = "Checking for duplicates..."
+        JOB_STORE[job_id]["message"] = "Running cross-format deduplication..."
         words     = extract_clean_words(pages)
         text_hash = compute_text_hash(words)
 
+        DOC_FORMATS = ("pdf", "docx")
+        cmp_formats = DOC_FORMATS if fmt in DOC_FORMATS else (fmt,)
+        ph = ",".join("?" * len(cmp_formats))
+
         dup = db_fetchone(
-            "SELECT doc_id, filename FROM documents_registry WHERE text_hash=? AND file_format=?",
-            (text_hash, fmt),
+            f"SELECT doc_id, filename FROM documents_registry WHERE text_hash=? AND file_format IN ({ph})",
+            (text_hash, *cmp_formats),
         )
         if dup:
-            JOB_STORE[job_id] = {"status": "failed", "message": f"Identical {fmt.upper()} already exists as '{dup[1]}' (id: {dup[0]})."}
+            JOB_STORE[job_id] = {"status": "failed", "message": f"Denied: Identical content already exists as '{dup[1]}'."}
             return
 
-        best_id, best_name, best_sim = None, None, 0.0
-        for eid, ename, ewset in db_fetchall(
-            "SELECT doc_id, filename, word_set FROM documents_registry WHERE file_format=?", (fmt,)
+        best_id, best_name, best_score, inherited_sats, inherited_depts = None, None, 0.0, "", ""
+        for eid, ename, ewset, efmt, esats, edepts in db_fetchall(
+            f"SELECT doc_id, filename, word_set, file_format, allowed_employees, allowed_departments "
+            f"FROM documents_registry WHERE file_format IN ({ph})",
+            cmp_formats,
         ):
             if not ewset:
                 continue
-            sim = jaccard_similarity(words, set(ewset.split(",")))
-            if sim >= EXACT_THRESHOLD:
-                JOB_STORE[job_id] = {"status": "failed", "message": f"{fmt.upper()} is {sim*100:.1f}% identical to '{ename}'. Looks like a rename."}
+            old_words   = set(ewset.split(","))
+            sim         = jaccard_similarity(words, old_words)
+            containment = len(words & old_words) / len(old_words) if old_words else 0.0
+
+            limit = EXACT_THRESHOLD if efmt == fmt else CROSS_FORMAT_THRESHOLD
+            if sim >= limit:
+                JOB_STORE[job_id] = {
+                    "status": "failed",
+                    "message": f"Denied: Duplicate of '{ename}' ({efmt.upper()}, {sim*100:.1f}% match).",
+                }
                 return
-            if sim > best_sim:
-                best_id, best_name, best_sim = eid, ename, sim
 
-        replaced_id   = best_id   if best_sim >= UPDATE_THRESHOLD else None
-        replaced_name = best_name if best_sim >= UPDATE_THRESHOLD else None
+            if efmt == fmt and (sim >= UPDATE_THRESHOLD or containment >= CONTAINMENT_THRESHOLD):
+                score = max(sim, containment)
+                if score > best_score:
+                    best_id, best_name, best_score = eid, ename, score
+                    inherited_sats  = esats or ""
+                    inherited_depts = edepts or ""
 
-        JOB_STORE[job_id]["message"] = "Creating embeddings (this may take a moment)..."
+        JOB_STORE[job_id]["message"] = "Scanning PII & generating embeddings..."
+        pii_summary    = scan_pii_with_spacy(pages)
         splitter       = RecursiveCharacterTextSplitter(chunk_size=400, chunk_overlap=50)
         parent_records = []
         child_chunks   = []
@@ -638,59 +536,84 @@ def process_document_bg(
                 }
                 child_chunks.append(child)
 
-        JOB_STORE[job_id]["message"] = "Saving to database and vector store..."
-        if replaced_id:
-            prev = db_fetchone("SELECT file_format, source_type FROM documents_registry WHERE doc_id=?", (replaced_id,))
-            _delete_document(replaced_id, prev[0] if prev else fmt, prev[1] if prev else source_type)
+        JOB_STORE[job_id]["message"] = "Committing to vault..."
+        final_sats  = allowed_employee_sats
+        final_depts = allowed_departments
+        if best_id:
+            prev = db_fetchone("SELECT file_format, source_type FROM documents_registry WHERE doc_id=?", (best_id,))
+            _delete_document(best_id, prev[0] if prev else fmt, prev[1] if prev else source_type)
+            if not final_sats.strip() and inherited_sats:
+                final_sats = inherited_sats
+            if not final_depts.strip() and inherited_depts:
+                final_depts = inherited_depts
 
         db_execute(
             "INSERT INTO documents_registry "
-            "(doc_id, filename, file_format, source_type, total_pages, file_hash, text_hash, word_set, sensitivity, allowed_employees) "
-            "VALUES (?,?,?,?,?,?,?,?,?,?)",
-            (doc_id, filename, fmt, source_type, len(pages), fhash, text_hash, ",".join(sorted(words)), sensitivity, allowed_employee_sats),
+            "(doc_id, filename, file_format, source_type, total_pages, file_size, uploaded_by, file_hash, text_hash, word_set, "
+            "sensitivity, allowed_employees, allowed_departments, pii_summary) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (
+                doc_id, filename, fmt, source_type, len(pages), file_size, uploaded_by, fhash, text_hash,
+                ",".join(sorted(words)), sensitivity, final_sats, final_depts, pii_summary,
+            ),
         )
         if parent_records:
             db_executemany("INSERT INTO parent_pages (id, text_content) VALUES (?,?)", parent_records)
         if child_chunks:
             get_chroma(fmt, source_type).add_documents(child_chunks)
 
+        pii_note = f" [PII Detected: {pii_summary}]" if pii_summary and sensitivity == "general" else ""
         msg = (
-            f"Updated version detected ({best_sim*100:.1f}% overlap with '{replaced_name}'). Old version replaced."
-            if replaced_id
-            else f"'{filename}' indexed successfully as [{source_type}]."
+            f"Updated version indexed (replaced '{best_name}', {best_score*100:.0f}% overlap).{pii_note}"
+            if best_id
+            else f"'{filename}' indexed successfully.{pii_note}"
         )
-        JOB_STORE[job_id] = {"status": "done", "message": msg, "doc_id": doc_id}
+        JOB_STORE[job_id] = {"status": "done", "message": msg, "doc_id": doc_id, "pii_summary": pii_summary}
         threading.Timer(300.0, lambda: JOB_STORE.pop(job_id, None)).start()
 
     except Exception as e:
-        JOB_STORE[job_id] = {"status": "failed", "message": f"Processing error: {e}"}
+        JOB_STORE[job_id] = {"status": "failed", "message": str(e)}
         threading.Timer(300.0, lambda: JOB_STORE.pop(job_id, None)).start()
     finally:
+        if os.path.exists(tmp_path):
+            os.remove(tmp_path)
+
+
+# ==========================================
+# REST ENDPOINTS
+# ==========================================
+
+def touch_documents(sources: list):
+    """Marks documents as recently used (shown as 'Last activity' on the Files page)."""
+    for s in sources or []:
+        did = s.get("doc_id") if isinstance(s, dict) else None
+        if not did:
+            continue
         try:
-            if os.path.exists(tmp_path):
-                os.remove(tmp_path)
+            db_execute("UPDATE documents_registry SET last_activity=CURRENT_TIMESTAMP WHERE doc_id=?", (did,))
         except Exception as e:
-            print(f"Warning: Could not delete temp file: {e}")
-
-
-@app.get("/health", summary="System Health", tags=["System"])
+            print(f"last_activity update failed: {e}")
+            
+@app.get("/health", tags=["System"])
 async def health_check():
     return {
-        "status":       "ok",
-        "version":      "2.1",
+        "status":  "ok",
+        "brand":   APP_NAME,
+        "tagline": APP_TAGLINE,
+        "version": APP_VERSION,
         "engines": {
-            "embeddings":   "BAAI/bge-small-en-v1.5 (FastEmbed)",
-            "reranker":     "FlashRank",
-            "llm":          "phi3.5 (Ollama)",
-            "vector_store": "ChromaDB (5 collections)",
-            "cache":        f"FAISS ({faiss_index.ntotal} entries)",
+            "embeddings":    "BAAI/bge-small-en-v1.5",
+            "reranker":      "FlashRank",
+            "nlp":           "spaCy (en_core_web_sm)",
+            "cloud_cascade": f"Groq ({bool(GROQ_API_KEY)}) -> Gemini ({bool(GEMINI_API_KEY)}) -> OpenRouter ({bool(OPENROUTER_API_KEY)})",
+            "local_llm":     f"{LOCAL_OLLAMA_MODEL} (Ollama)",
+            "vector_store":  "ChromaDB (4 collections)",
+            "cache":         f"FAISS ({faiss_index.ntotal} entries)",
         },
-        "auth_model":   "SAT (Secure Access Token)",
-        "access_model": "Per-employee ACL on every document",
     }
 
 
-@app.get("/me", summary="Who Am I", tags=["Auth"])
+@app.get("/me", tags=["Auth"])
 async def get_me(x_sat_token: Optional[str] = Header(None)):
     user = require_auth(x_sat_token)
     return {
@@ -699,44 +622,67 @@ async def get_me(x_sat_token: Optional[str] = Header(None)):
         "department":        user["department"],
         "reporting_manager": user["reporting_manager"],
         "role":              user["role"],
+        "job_title":         user.get("job_title", ""),
+        "email":             user.get("email", ""),
+        "career_level":      user.get("career_level", "CL-8"),
+        "date_of_joining":   user.get("date_of_joining", ""),
+        "local_model":       LOCAL_OLLAMA_MODEL,
+    }
+
+@app.get("/me/activity", tags=["Auth"])
+async def my_activity(limit: int = 10, x_sat_token: Optional[str] = Header(None)):
+    user  = require_auth(x_sat_token)
+    limit = max(1, min(limit, 50))
+    rows  = db_fetchall(
+        "SELECT timestamp, question, engine_used, access_denied "
+        "FROM query_audit WHERE user_id=? ORDER BY timestamp DESC LIMIT ?",
+        (user["user_id"], limit),
+    )
+    return {
+        "total": len(rows),
+        "activity": [
+            {
+                "timestamp":     r[0],
+                "question":      r[1],
+                "engine_used":   r[2] or "unknown",
+                "access_denied": bool(r[3]),
+            }
+            for r in rows
+        ],
     }
 
 
-@app.post("/users/create", summary="Create Employee (Admin Only)", tags=["Admin"])
+@app.post("/users/create", tags=["Admin"])
 async def create_user(req: CreateUserRequest, x_sat_token: Optional[str] = Header(None)):
     require_admin(x_sat_token)
-
     if db_fetchone("SELECT emp_id FROM users WHERE emp_id=?", (req.emp_id,)):
         raise HTTPException(400, f"Employee ID '{req.emp_id}' already exists.")
 
     new_sat = f"sat-{uuid.uuid4().hex}"
     db_execute(
-        "INSERT INTO users (user_id, emp_id, first_name, last_name, department, job_title, email, reporting_manager, role, sat_token) "
-        "VALUES (?,?,?,?,?,?,?,?,?,?)",
-        (str(uuid.uuid4()), req.emp_id, req.first_name, req.last_name, req.department,
-         req.job_title, req.email, req.reporting_manager, "employee", new_sat),
+        "INSERT INTO users (user_id, emp_id, first_name, last_name, department, job_title, email, reporting_manager, career_level, date_of_joining, role, sat_token) "
+        "VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+        (
+            str(uuid.uuid4()), req.emp_id, req.first_name, req.last_name,
+            req.department, req.job_title, req.email, req.reporting_manager,
+            req.career_level.strip() or "CL-8", req.date_of_joining.strip(), "employee", new_sat,
+        ),
     )
-    return {
-        "message":   f"Employee '{req.first_name} {req.last_name}' created successfully.",
-        "emp_id":    req.emp_id,
-        "sat_token": new_sat,
-        "note":      "Share this SAT token with the employee. It is their login credential.",
-    }
+    return {"message": f"Employee '{req.first_name} {req.last_name}' provisioned.", "emp_id": req.emp_id, "sat_token": new_sat}
 
 
-@app.get("/users/list", summary="List All Employees (Admin Only)", tags=["Admin"])
+@app.get("/users/list", tags=["Admin"])
 async def list_users(x_sat_token: Optional[str] = Header(None)):
     require_admin(x_sat_token)
     rows = db_fetchall(
-        "SELECT user_id, emp_id, first_name, last_name, department, job_title, email, reporting_manager, role, sat_token "
+        "SELECT user_id, emp_id, first_name, last_name, department, job_title, email, reporting_manager, role, sat_token, career_level, date_of_joining "
         "FROM users ORDER BY role DESC, last_name"
     )
-    users = []
-    for r in rows:
-        users.append({
+    users = [
+        {
             "user_id":           r[0],
             "emp_id":            r[1],
-            "name":              f"{r[2]} {r[3]}",
+            "name":              f"{r[2]} {r[3]}".strip(),
             "first_name":        r[2],
             "last_name":         r[3],
             "department":        r[4],
@@ -745,197 +691,310 @@ async def list_users(x_sat_token: Optional[str] = Header(None)):
             "reporting_manager": r[7],
             "role":              r[8],
             "sat_token":         r[9],
-        })
+            "career_level":      r[10] or "CL-8",
+            "date_of_joining":   r[11] or "",
+        }
+        for r in rows
+    ]
     return {"total": len(users), "employees": users}
 
 
-@app.delete("/users/delete/{emp_id}", summary="Delete Employee (Admin Only)", tags=["Admin"])
-async def delete_user(emp_id: str, x_sat_token: Optional[str] = Header(None)):
+@app.patch("/users/{emp_id}", tags=["Admin"])
+async def update_user(emp_id: str, req: UpdateUserRequest, x_sat_token: Optional[str] = Header(None)):
     require_admin(x_sat_token)
+    row = db_fetchone("SELECT user_id FROM users WHERE emp_id=?", (emp_id,))
+    if not row:
+        raise HTTPException(404, f"Employee '{emp_id}' not found.")
+    new_emp_id = req.emp_id.strip().upper()
+    if new_emp_id != emp_id and db_fetchone("SELECT emp_id FROM users WHERE emp_id=?", (new_emp_id,)):
+        raise HTTPException(400, f"Employee ID '{new_emp_id}' already exists.")
+    db_execute(
+        "UPDATE users SET emp_id=?, first_name=?, last_name=?, department=?, job_title=?, email=?, reporting_manager=?, career_level=?, date_of_joining=? WHERE emp_id=?",
+        (
+            new_emp_id, req.first_name.strip(), req.last_name.strip(), req.department.strip(),
+            req.job_title.strip(), req.email.strip(), req.reporting_manager.strip(),
+            req.career_level.strip() or "CL-8", req.date_of_joining.strip(), emp_id,
+        ),
+    )
+    _clear_cache_internal()
+    return {"message": f"Updated {req.first_name} {req.last_name} ({new_emp_id}).", "emp_id": new_emp_id}
 
+
+@app.post("/users/{emp_id}/reset-sat", tags=["Admin"])
+async def reset_user_sat(emp_id: str, x_sat_token: Optional[str] = Header(None)):
+    require_admin(x_sat_token)
     if emp_id.upper().startswith("EMP-ADMIN"):
-        raise HTTPException(403, "Super Admin cannot be deleted.")
-
-    row = db_fetchone("SELECT user_id, sat_token FROM users WHERE emp_id=?", (emp_id,))
+        raise HTTPException(403, "Super Admin SAT cannot be reset from here.")
+    row = db_fetchone("SELECT first_name, last_name, sat_token FROM users WHERE emp_id=?", (emp_id,))
     if not row:
         raise HTTPException(404, f"Employee '{emp_id}' not found.")
 
-    sat_to_remove = row[1]
+    old_sat = row[2]
+    new_sat = f"sat-{uuid.uuid4().hex}"
+    db_execute("UPDATE users SET sat_token=? WHERE emp_id=?", (new_sat, emp_id))
+    if old_sat:
+        replace_sat_in_documents(old_sat, new_sat)
+    _clear_cache_internal()
+    full_name = f"{row[0]} {row[1]}".strip()
+    return {
+        "message": f"SAT reset for {full_name} ({emp_id}).",
+        "emp_id": emp_id,
+        "sat_token": new_sat,
+    }
+
+
+@app.delete("/users/delete/{emp_id}", tags=["Admin"])
+async def delete_user(emp_id: str, x_sat_token: Optional[str] = Header(None)):
+    require_admin(x_sat_token)
+    if emp_id.upper().startswith("EMP-ADMIN"):
+        raise HTTPException(403, "Super Admin cannot be deleted.")
+    row = db_fetchone("SELECT user_id, sat_token FROM users WHERE emp_id=?", (emp_id,))
+    if not row:
+        raise HTTPException(404, f"Employee '{emp_id}' not found.")
     db_execute("DELETE FROM users WHERE emp_id=?", (emp_id,))
-
-    if sat_to_remove:
-        strip_sat_from_documents(sat_to_remove)
+    if row[1]:
+        strip_sat_from_documents(row[1])
         _clear_cache_internal()
+    return {"message": f"Employee {emp_id} revoked and ACLs purged."}
 
-    return {"message": f"Employee {emp_id} permanently removed. Document ACLs cleaned up."}
 
-
-@app.post("/upload", summary="Upload Document (Admin Only)", tags=["Ingestion"])
+@app.post("/upload", tags=["Ingestion"])
 async def upload_document(
     background_tasks:      BackgroundTasks,
     file:                  UploadFile = File(...),
-    source_type:           str = Form("document"),
+    source_type:           Optional[str] = Form(None),
     sensitivity:           str = Form("general"),
     allowed_employee_sats: str = Form(""),
+    allowed_departments:   str = Form(""),
     x_sat_token:           Optional[str] = Header(None),
 ):
-    require_admin(x_sat_token)
-
-    if source_type not in SOURCE_TYPE_LABELS:
-        raise HTTPException(400, f"Invalid source_type. Must be one of: {SOURCE_TYPE_LABELS}")
+    admin_user = require_admin(x_sat_token)
+    uploader_label = f"{admin_user['full_name']} ({admin_user['emp_id']})"
     if sensitivity not in ["general", "confidential", "restricted"]:
-        raise HTTPException(400, "Invalid sensitivity. Must be: general, confidential, or restricted.")
+        raise HTTPException(400, "Invalid sensitivity level.")
 
     ext = os.path.splitext(file.filename)[1].lower()
     if ext not in [".pdf", ".docx", ".csv", ".json"]:
-        raise HTTPException(400, "Only PDF, DOCX, CSV, and JSON files are accepted.")
+        raise HTTPException(400, "Accepted formats: PDF, DOCX, CSV, JSON.")
 
-    fmt    = ext.lstrip(".")
+    fmt = ext.lstrip(".")
+    resolved_source_type = source_type if source_type in SOURCE_TYPE_LABELS else FORMAT_TO_COLLECTION.get(fmt, "document")
     job_id = str(uuid.uuid4())
+    fd, tmp_path = tempfile.mkstemp(suffix=ext)
+    os.close(fd)
+    with open(tmp_path, "wb") as f:
+        shutil.copyfileobj(file.file, f)
 
-    try:
-        fd, tmp_path = tempfile.mkstemp(suffix=ext)
-        os.close(fd)
-        with open(tmp_path, "wb") as f:
-            shutil.copyfileobj(file.file, f)
-    except Exception as e:
-        raise HTTPException(500, f"Failed to save uploaded file: {e}")
-
-    JOB_STORE[job_id] = {"status": "processing", "message": "File received, queued for processing..."}
+    JOB_STORE[job_id] = {"status": "processing", "message": "Queued for ingestion..."}
     background_tasks.add_task(
-        process_document_bg, job_id, tmp_path, file.filename, fmt, source_type, sensitivity, allowed_employee_sats,
+        process_document_bg,
+        job_id, tmp_path, file.filename, fmt, resolved_source_type, sensitivity,
+        allowed_employee_sats, allowed_departments, uploader_label
     )
-    return {"job_id": job_id, "status": "processing", "message": "Upload accepted. Poll /upload/status/{job_id} to track progress."}
+    return {"job_id": job_id, "status": "processing"}
 
 
-@app.get("/upload/status/{job_id}", summary="Upload Job Status", tags=["Ingestion"])
+@app.get("/upload/status/{job_id}", tags=["Ingestion"])
 async def get_upload_status(job_id: str, x_sat_token: Optional[str] = Header(None)):
-    require_auth(x_sat_token)
+    require_admin(x_sat_token)
     if job_id not in JOB_STORE:
-        raise HTTPException(404, "Job not found or already expired.")
+        raise HTTPException(404, "Job not found.")
     return JOB_STORE[job_id]
 
 
-@app.post("/query", summary="Query Documents", tags=["Query"])
+@app.post("/query", tags=["Query"])
 async def query_documents(req: QueryRequest, x_sat_token: Optional[str] = Header(None)):
+    t_start = time.perf_counter()
     user = require_auth(x_sat_token)
     role = user["role"]
+    requested_local = (req.mode or "turbo").lower() == "local"
 
     if is_sensitive_query(req.question) and role == "employee":
-        log_audit(user, req.question, "BLOCKED: sensitive query", [], access_denied=True)
-        raise HTTPException(403, "Your query contains terms associated with restricted information. Please reach out to your manager or the compliance team.")
+        log_audit(user, req.question, "BLOCKED: sensitive keyword guardrail", [], "guardrail", access_denied=True)
+        raise HTTPException(403, "Query contains restricted keywords. Contact compliance or your manager.")
 
     try:
-        q_vec = np.array([embedder.embed_query(req.question)], dtype=np.float32)
+        q_vec = np.array([await run_in_threadpool(embedder.embed_query, req.question)], dtype=np.float32)
+        req_scope = {
+            "doc_id": (req.doc_id or "").strip(),
+            "mode":   "local" if requested_local else "turbo",
+        }
 
         with cache_lock:
             index_total = faiss_index.ntotal
 
         if index_total > 0:
             with cache_lock:
-                dists, idxs = faiss_index.search(q_vec, k=1)
-            if dists[0][0] < 0.15:
-                cache_key     = int(idxs[0][0])
+                dists, idxs = faiss_index.search(q_vec, k=min(5, faiss_index.ntotal))
+            for dist, cache_key in zip(dists[0], idxs[0]):
+                if cache_key < 0 or dist >= 0.14:
+                    continue
                 with cache_lock:
-                    cached_result = cache_texts.get(cache_key)
-                if cached_result is not None:
-                    can_use_cache = True
-                    if isinstance(cached_result, dict):
-                        for src in cached_result.get("sources", []):
-                            doc_row = db_fetchone(
-                                "SELECT allowed_employees FROM documents_registry WHERE doc_id=?",
-                                (src.get("doc_id", ""),)
-                            )
-                            if not doc_row or not employee_has_doc_access(user, doc_row[0]):
-                                can_use_cache = False
-                                break
-                    if can_use_cache:
-                        if isinstance(cached_result, dict):
-                            result_copy = cached_result.copy()
-                            result_copy["llm"] = f"semantic_cache ({result_copy.get('llm', '')})"
-                            result_copy["retrieval_trace"] = {"cache_hit": True}
-                            log_audit(user, req.question, result_copy.get("answer", "")[:200], result_copy.get("sources", []))
-                            return result_copy
-                        log_audit(user, req.question, str(cached_result)[:200], [])
-                        return {"answer": cached_result, "llm": "semantic_cache", "sources": [], "retrieval_trace": {"cache_hit": True}}
+                    cached_result = cache_texts.get(int(cache_key))
+                if not isinstance(cached_result, dict) or cached_result.get("_scope") != req_scope:
+                    continue
 
+                can_use_cache = True
+                for src in cached_result.get("sources", []):
+                    doc_row = db_fetchone(
+                        "SELECT allowed_employees, allowed_departments FROM documents_registry WHERE doc_id=?",
+                        (src.get("doc_id", ""),),
+                    )
+                    if not doc_row or not employee_has_doc_access(user, doc_row[0], doc_row[1]):
+                        can_use_cache = False
+                        break
+                if not can_use_cache:
+                    continue
+
+                elapsed_s = round(max(0.01, time.perf_counter() - t_start), 2)
+                res_copy = {k: v for k, v in cached_result.items() if k != "_scope"}
+                raw_toks = int(res_copy.pop("_raw_tokens", 0) or 0)
+                if raw_toks <= 0:
+                    raw_toks = max(120, len(res_copy.get("answer", "")) // 3)
+                res_copy["llm"] = f"semantic-cache ({res_copy.get('llm', '')})"
+                res_copy["latency_s"] = elapsed_s
+                res_copy["tokens_saved_pct"] = 100
+                res_copy["retrieval_trace"] = {"cache_hit": True}
+                log_audit(
+                    user,
+                    req.question,
+                    res_copy.get("answer", "")[:200],
+                    res_copy.get("sources", []),
+                    res_copy["llm"],
+                    cache_saved_tokens=raw_toks,
+                    pruned_saved_tokens=0,
+                    llm_tokens=0,
+                )
+                touch_documents(res_copy.get("sources", []))
+                return res_copy
+            
         if req.doc_id and req.doc_id.strip():
             doc_row = db_fetchone(
-                "SELECT file_format, source_type, sensitivity, allowed_employees FROM documents_registry WHERE doc_id=?",
+                "SELECT file_format, source_type, sensitivity, allowed_employees, allowed_departments "
+                "FROM documents_registry WHERE doc_id=?",
                 (req.doc_id,),
             )
             if not doc_row:
-                raise HTTPException(404, f"Document '{req.doc_id}' not found.")
-            doc_fmt, doc_source, _, doc_allowed = doc_row[0] or "pdf", doc_row[1] or "document", doc_row[2], doc_row[3] or ""
-            if not employee_has_doc_access(user, doc_allowed):
-                log_audit(user, req.question, "BLOCKED: no ACL access to document", [], access_denied=True)
-                raise HTTPException(403, "You do not have access to this document.")
-            chunks         = get_chroma(doc_fmt, doc_source).similarity_search(req.question, k=16, filter={"doc_id": req.doc_id})
-            routed_sources = [doc_source]
+                raise HTTPException(404, "Target document not found.")
+            doc_fmt, doc_source, _, doc_sats, doc_depts = doc_row
+            if not employee_has_doc_access(user, doc_sats or "", doc_depts or ""):
+                log_audit(user, req.question, "BLOCKED: unauthorized doc_id", [], "acl-guard", access_denied=True)
+                raise HTTPException(403, "Access denied to selected document.")
+            chunks = await run_in_threadpool(
+                get_chroma(doc_fmt or "pdf", doc_source or "document").similarity_search,
+                req.question, k=20, filter={"doc_id": req.doc_id},
+            )
+            routed_sources = [doc_source or "document"]
         else:
             routed_sources = route_query_to_sources(req.question)
             chunks = []
             for src_type in routed_sources:
-                collection_key = SOURCE_TYPE_TO_COLLECTION.get(src_type, "pdf")
-                candidate      = CHROMA_COLLECTIONS[collection_key].similarity_search(req.question, k=8)
+                col_key   = SOURCE_TYPE_TO_COLLECTION.get(src_type, "documents")
+                candidate = await run_in_threadpool(CHROMA_COLLECTIONS[col_key].similarity_search, req.question, k=12)
                 for c in candidate:
                     drow = db_fetchone(
-                        "SELECT allowed_employees FROM documents_registry WHERE doc_id=?",
-                        (c.metadata.get("doc_id", ""),)
+                        "SELECT allowed_employees, allowed_departments FROM documents_registry WHERE doc_id=?",
+                        (c.metadata.get("doc_id", ""),),
                     )
-                    if drow and employee_has_doc_access(user, drow[0]):
+                    if drow and employee_has_doc_access(user, drow[0] or "", drow[1] or ""):
                         chunks.append(c)
 
             if not chunks:
-                fallback = (
-                    CHROMA_COLLECTIONS["pdf"].similarity_search(req.question, k=6) +
-                    CHROMA_COLLECTIONS["docx"].similarity_search(req.question, k=6)
-                )
+                fallback = await run_in_threadpool(CHROMA_COLLECTIONS["documents"].similarity_search, req.question, k=10)
                 for c in fallback:
                     drow = db_fetchone(
-                        "SELECT allowed_employees FROM documents_registry WHERE doc_id=?",
-                        (c.metadata.get("doc_id", ""),)
+                        "SELECT allowed_employees, allowed_departments FROM documents_registry WHERE doc_id=?",
+                        (c.metadata.get("doc_id", ""),),
                     )
-                    if drow and employee_has_doc_access(user, drow[0]):
+                    if drow and employee_has_doc_access(user, drow[0] or "", drow[1] or ""):
                         chunks.append(c)
 
         if not chunks:
-            log_audit(user, req.question, "No accessible content found.", [])
+            log_audit(user, req.question, "No accessible content matched.", [], "none")
             return {
-                "answer":    "No relevant content was found in the documents you have access to.",
-                "sources":   [],
-                "confidence": {"score": 0.0, "label": "low", "note": "No chunks retrieved after ACL filtering."},
-                "retrieval_trace": {
-                    "cache_hit":    False,
-                    "routed_to":    routed_sources if not req.doc_id else ["specific_doc"],
-                    "chunks_found": 0,
-                },
+                "answer": "No relevant information found across your authorized documents.",
+                "llm": "retrieval/no-match",
+                "sources": [],
+                "confidence": {"score": 0.0, "label": "low", "note": "Zero authorized chunks matched."},
+                "retrieval_trace": {"cache_hit": False, "routed_to": routed_sources, "chunks_found": 0},
             }
 
-        raw_reranked = ranker.rerank(RerankRequest(
+        rerank_request = RerankRequest(
             query=req.question,
             passages=[{"id": str(i), "text": c.page_content, "meta": c.metadata} for i, c in enumerate(chunks)],
-        ))[:4]
+        )
+        raw_reranked = await run_in_threadpool(ranker.rerank, rerank_request)
+        normalized = [_normalize_rerank_result(r) for r in raw_reranked]
+        q_entities = extract_query_entities(req.question)
+        if q_entities:
+            for item in normalized:
+                txt_low = item["text"].lower()
+                hits = sum(1 for ent in q_entities if ent in txt_low)
+                if hits:
+                    item["score"] = float(item["score"]) + (0.08 * hits)
+            normalized.sort(key=lambda x: x["score"], reverse=True)
 
-        reranked = [_normalize_rerank_result(r) for r in raw_reranked]
+        q_words = set(re.findall(r'[a-z]+', req.question.lower()))
+        is_broad = bool(q_words & BROAD_QUERY_TERMS)
+        top_score = float(normalized[0].get("score", 0.0)) if normalized else 0.0
+
+        # Adaptive retrieval budget: specific high-confidence questions need fewer pages
+        if not is_broad and top_score >= 0.85:
+            reranked = normalized[:3]
+            total_char_cap = 4500
+            per_page_cap = 2200
+        else:
+            reranked = normalized[:6]
+            total_char_cap = 9500
+            per_page_cap = 2600
+
+        # Calculate raw baseline context across all retrieved candidate pages vs pruned Top-K context
+        all_candidate_pids = {
+            c.metadata.get("parent_id", "")
+            for c in chunks
+            if c.metadata.get("parent_id", "")
+        }
+        raw_baseline_chars = 0
+        for cpid in all_candidate_pids:
+            prow = db_fetchone("SELECT LENGTH(text_content) FROM parent_pages WHERE id=?", (cpid,))
+            if prow and prow[0]:
+                raw_baseline_chars += int(prow[0])
 
         context = ""
+        has_restricted_source = False
+        seen_parents = set()
         for chunk in reranked:
             meta      = chunk.get("meta", {})
             parent_id = meta.get("parent_id", "")
-            doc_name  = meta.get("doc_name", "Unknown File")
-            row       = db_fetchone("SELECT text_content FROM parent_pages WHERE id=?", (parent_id,))
-            if row:
-                parent  = row[0]
-                snippet = chunk.get("text", "")[:80]
-                pos     = parent.find(snippet)
-                if pos != -1:
-                    window = parent[max(0, pos - 300): pos + len(chunk.get("text", "")) + 300]
-                    context += f"\n\n[Source File: {doc_name}]\n{window}"
-                else:
-                    context += f"\n\n[Source File: {doc_name}]\n{chunk.get('text', '')}"
+            if meta.get("sensitivity") == "restricted":
+                has_restricted_source = True
+            if not parent_id or parent_id in seen_parents:
+                continue
+            seen_parents.add(parent_id)
+            row = db_fetchone("SELECT text_content FROM parent_pages WHERE id=?", (parent_id,))
+            if row and row[0]:
+                compressed = compress_page_for_query(
+                    row[0], req.question, q_entities, max_chars=per_page_cap
+                )
+                if len(context) + len(compressed) > total_char_cap:
+                    remaining = max(0, total_char_cap - len(context))
+                    if remaining > 300:
+                        context += f"\n\n---\n{compressed[:remaining]}"
+                    break
+                context += f"\n\n---\n{compressed}"
 
-        answer = await (rag_prompt | llm).ainvoke({"context": context, "question": req.question})
+        sent_chars = len(context.strip())
+        raw_tokens = max(1, round(raw_baseline_chars / 4)) if raw_baseline_chars > 0 else max(1, round(sent_chars / 4))
+        llm_tokens = max(1, round(sent_chars / 4)) if sent_chars > 0 else 0
+        pruned_saved_tokens = max(0, raw_tokens - llm_tokens)
+
+        if raw_baseline_chars > sent_chars and raw_baseline_chars > 0:
+            tokens_saved_pct = min(99, max(0, round(((raw_baseline_chars - sent_chars) / raw_baseline_chars) * 100)))
+        else:
+            tokens_saved_pct = 0
+
+        force_local = requested_local or has_restricted_source
+        answer_text, engine_used = await generate_with_cascade(context, req.question, force_local=force_local)
 
         docs_map = {}
         for chunk in reranked:
@@ -943,7 +1002,7 @@ async def query_documents(req: QueryRequest, x_sat_token: Optional[str] = Header
             pid      = meta.get("parent_id", "")
             did      = meta.get("doc_id", "")
             page_str = pid.split("_page_")[-1]
-            page_num = str(int(page_str) + 1) if page_str.isdigit() else "unknown"
+            page_num = str(int(page_str) + 1) if page_str.isdigit() else "1"
             if did not in docs_map:
                 docs_map[did] = {
                     "filename":    meta.get("doc_name", ""),
@@ -956,6 +1015,11 @@ async def query_documents(req: QueryRequest, x_sat_token: Optional[str] = Header
             docs_map[did]["pages"].add(page_num)
             docs_map[did]["chunk_refs"].append(pid)
 
+        for _did, _d in docs_map.items():
+            _row = db_fetchone("SELECT filename FROM documents_registry WHERE doc_id=?", (_did,))
+            if _row and _row[0]:
+                _d["filename"] = _row[0]
+                
         source_details = [
             {
                 "filename":    d["filename"],
@@ -968,32 +1032,44 @@ async def query_documents(req: QueryRequest, x_sat_token: Optional[str] = Header
             for d in docs_map.values()
         ]
 
+        elapsed_s     = round(max(0.01, time.perf_counter() - t_start), 2)
         confidence    = compute_confidence(reranked)
         response_data = {
-            "answer":   answer.content,
-            "llm":      getattr(llm, "model", "unknown_model"),
-            "sources":  source_details,
-            "confidence": confidence,
+            "answer":           answer_text,
+            "llm":              engine_used,
+            "latency_s":        elapsed_s,
+            "tokens_saved_pct": tokens_saved_pct,
+            "sources":          source_details,
+            "confidence":       confidence,
             "retrieval_trace": {
                 "cache_hit":        False,
+                "sovereign_locked": has_restricted_source,
+                "entities_matched": sorted(q_entities),
                 "routed_to":        routed_sources if not req.doc_id else ["specific_doc"],
                 "chunks_retrieved": len(chunks),
-                "chunks_reranked":  len(reranked),
-                "queried_by": {
-                    "emp_id":     user["emp_id"],
-                    "name":       user["full_name"],
-                    "department": user["department"],
-                    "role":       user["role"],
-                },
+                "chunks_used":      len(reranked),
             },
         }
+    
 
         with cache_lock:
             next_idx = faiss_index.ntotal
-            cache_texts[next_idx] = response_data
+            cache_texts[next_idx] = {**response_data, "_scope": req_scope, "_raw_tokens": raw_tokens}
             faiss_index.add(q_vec)
+            
+        _persist_cache_async()
 
-        log_audit(user, req.question, answer.content[:200], source_details)
+        log_audit(
+            user,
+            req.question,
+            answer_text[:200],
+            source_details,
+            engine_used,
+            cache_saved_tokens=0,
+            pruned_saved_tokens=pruned_saved_tokens,
+            llm_tokens=llm_tokens,
+        )
+        touch_documents(source_details)
         return response_data
 
     except HTTPException:
@@ -1002,76 +1078,129 @@ async def query_documents(req: QueryRequest, x_sat_token: Optional[str] = Header
         raise HTTPException(500, f"Query failed: {e}")
 
 
-@app.get("/documents", summary="List Accessible Documents", tags=["Management"])
+@app.get("/documents", tags=["Management"])
 async def list_documents(x_sat_token: Optional[str] = Header(None)):
     user = require_auth(x_sat_token)
     rows = db_fetchall(
-        "SELECT doc_id, filename, file_format, source_type, total_pages, upload_time, sensitivity, allowed_employees "
+        "SELECT doc_id, filename, file_format, source_type, total_pages, upload_time, "
+        "sensitivity, allowed_employees, allowed_departments, pii_summary, last_activity, file_size, uploaded_by "
         "FROM documents_registry ORDER BY upload_time DESC"
     )
     docs = []
-    for doc_id, filename, fmt, src_type, pages, uploaded_at, sens, allowed in rows:
-        if not employee_has_doc_access(user, allowed or ""):
+    for doc_id, filename, fmt, src_type, pages, uploaded_at, sens, allowed_sats, allowed_depts, pii, last_act, fsize, up_by in rows:
+        if not employee_has_doc_access(user, allowed_sats or "", allowed_depts or ""):
             continue
-        try:
-            chunks = len(get_chroma(fmt or "pdf", src_type or "document").get(where={"doc_id": doc_id})["ids"])
-        except Exception:
-            chunks = -1
+        chunks = 0
+        kb_val = (fsize or 0) / 1024.0
+        size_kb = "—" if kb_val <= 0 else (f"{kb_val:.1f} KB" if kb_val < 10 else f"{round(kb_val)} KB")
         docs.append({
-            "document_id":  doc_id,
-            "filename":     filename,
-            "format":       fmt or "pdf",
-            "source_type":  src_type or "document",
-            "sensitivity":  sens or "general",
-            "total_pages":  pages,
-            "chunks":       chunks,
-            "uploaded_at":  uploaded_at,
-            "allowed_sats": allowed or "",
+            "document_id":         doc_id,
+            "filename":            filename,
+            "format":              fmt or "pdf",
+            "source_type":         src_type or "document",
+            "sensitivity":         sens or "general",
+            "total_pages":         pages,
+            "chunks":              chunks,
+            "uploaded_at":         uploaded_at,
+            "last_activity":       last_act or uploaded_at,
+            "file_size_kb":        size_kb,
+            "uploaded_by":         up_by or "Admin",
+            "allowed_sats":        (allowed_sats or "") if user["role"] == "admin" else "",
+            "allowed_departments": allowed_depts or "",
+            "pii_summary":         pii or "",
         })
     return {"total": len(docs), "documents": docs}
 
 
-@app.delete("/documents/{doc_id}", summary="Delete Document (Admin Only)", tags=["Management"])
+@app.delete("/documents/{doc_id}", tags=["Management"])
 async def delete_document(doc_id: str = Path(...), x_sat_token: Optional[str] = Header(None)):
     require_admin(x_sat_token)
     row = db_fetchone("SELECT filename, file_format, source_type FROM documents_registry WHERE doc_id=?", (doc_id,))
     if not row:
-        raise HTTPException(404, f"Document '{doc_id}' not found.")
-    try:
-        _delete_document(doc_id, row[1] or "pdf", row[2] or "document")
-        return {"message": f"'{row[0]}' has been permanently deleted.", "document_id": doc_id}
-    except Exception as e:
-        raise HTTPException(500, f"Deletion failed: {e}")
+        raise HTTPException(404, "Document not found.")
+    _delete_document(doc_id, row[1] or "pdf", row[2] or "document")
+    return {"message": f"'{row[0]}' deleted.", "document_id": doc_id}
 
-
-@app.patch("/documents/{doc_id}/access", summary="Update Document ACL (Admin Only)", tags=["Management"])
-async def update_document_access(
-    doc_id:                str = Path(...),
-    allowed_employee_sats: str = Form(...),
-    x_sat_token:           Optional[str] = Header(None),
+@app.patch("/documents/{doc_id}/rename", tags=["Management"])
+async def rename_document(
+    doc_id:      str = Path(...),
+    new_name:    str = Form(...),
+    x_sat_token: Optional[str] = Header(None),
 ):
     require_admin(x_sat_token)
     row = db_fetchone("SELECT filename FROM documents_registry WHERE doc_id=?", (doc_id,))
     if not row:
-        raise HTTPException(404, f"Document '{doc_id}' not found.")
-    db_execute("UPDATE documents_registry SET allowed_employees=? WHERE doc_id=?", (allowed_employee_sats, doc_id))
+        raise HTTPException(404, "Document not found.")
+
+    old_name = row[0] or ""
+    name = os.path.basename(new_name.replace("\\", "/")).strip()
+    if not name or len(name) > 150:
+        raise HTTPException(400, "Enter a file name of up to 150 characters.")
+
+    old_ext = os.path.splitext(old_name)[1]
+    if old_ext and not name.lower().endswith(old_ext.lower()):
+        name += old_ext
+
+    db_execute(
+        "UPDATE documents_registry SET filename=?, last_activity=CURRENT_TIMESTAMP WHERE doc_id=?",
+        (name, doc_id),
+    )
     _clear_cache_internal()
-    return {"message": f"Access list for '{row[0]}' updated.", "doc_id": doc_id, "new_access": allowed_employee_sats}
+    return {"message": f"Renamed to '{name}'.", "doc_id": doc_id, "filename": name}
+
+@app.patch("/documents/{doc_id}/access", tags=["Management"])
+async def update_document_access(
+    doc_id:                str = Path(...),
+    sensitivity:           Optional[str] = Form(None),
+    allowed_employee_sats: str = Form(""),
+    allowed_departments:   str = Form(""),
+    x_sat_token:           Optional[str] = Header(None),
+):
+    require_admin(x_sat_token)
+    row = db_fetchone(
+        "SELECT filename, file_format, source_type, sensitivity FROM documents_registry WHERE doc_id=?",
+        (doc_id,),
+    )
+    if not row:
+        raise HTTPException(404, "Document not found.")
+
+    new_sens = sensitivity.strip().lower() if sensitivity else (row[3] or "general")
+    if new_sens not in ["general", "confidential", "restricted"]:
+        raise HTTPException(400, "Invalid sensitivity level.")
+
+    db_execute(
+        "UPDATE documents_registry SET sensitivity=?, allowed_employees=?, allowed_departments=?, last_activity=CURRENT_TIMESTAMP WHERE doc_id=?",
+        (new_sens, allowed_employee_sats, allowed_departments, doc_id),
+    )
+
+    # Sync updated sensitivity into ChromaDB chunk metadata for sovereign lock enforcement
+    try:
+        chroma = get_chroma(row[1] or "pdf", row[2] or "document")
+        existing = chroma.get(where={"doc_id": doc_id})
+        if existing and existing.get("ids"):
+            updated_metas = [{**(m or {}), "sensitivity": new_sens} for m in existing["metadatas"]]
+            chroma._collection.update(ids=existing["ids"], metadatas=updated_metas)
+    except Exception as e:
+        print(f"Warning: ChromaDB sensitivity sync failed for doc_id={doc_id}: {e}")
+
+    _clear_cache_internal()
+    return {"message": f"Access & sensitivity updated for '{row[0]}'.", "doc_id": doc_id}
 
 
-@app.delete("/cache", summary="Clear Semantic Cache (Admin Only)", tags=["System"])
+@app.delete("/cache", tags=["System"])
 async def clear_cache(x_sat_token: Optional[str] = Header(None)):
     require_admin(x_sat_token)
     _clear_cache_internal()
-    return {"message": "Semantic cache cleared successfully.", "entries": 0}
+    return {"message": "Semantic cache purged.", "entries": 0}
 
 
-@app.get("/audit", summary="Audit Log (Admin Only)", tags=["Admin"])
+@app.get("/audit", tags=["Admin"])
 async def get_audit_log(limit: int = 100, x_sat_token: Optional[str] = Header(None)):
     require_admin(x_sat_token)
+    limit = max(1, min(limit, 500))
     rows = db_fetchall(
         "SELECT audit_id, emp_id, full_name, role, department, question, answer_summary, "
-        "sources_used, timestamp, access_denied "
+        "sources_used, engine_used, timestamp, access_denied "
         "FROM query_audit ORDER BY timestamp DESC LIMIT ?",
         (limit,),
     )
@@ -1087,9 +1216,208 @@ async def get_audit_log(limit: int = 100, x_sat_token: Optional[str] = Header(No
                 "question":       r[5],
                 "answer_summary": r[6],
                 "sources_used":   r[7],
-                "timestamp":      r[8],
-                "access_denied":  bool(r[9]),
+                "engine_used":    r[8] or "unknown",
+                "timestamp":      r[9],
+                "access_denied":  bool(r[10]),
             }
             for r in rows
         ],
     }
+
+
+@app.get("/audit/export", tags=["Admin"])
+async def export_audit_csv(x_sat_token: Optional[str] = Header(None)):
+    require_admin(x_sat_token)
+    ist = ZoneInfo("Asia/Kolkata")
+    rows = db_fetchall(
+        "SELECT timestamp, emp_id, full_name, role, department, question, answer_summary, engine_used, access_denied "
+        "FROM query_audit ORDER BY timestamp DESC")
+
+    buf = io.StringIO()
+    writer = csv.writer(buf)
+    writer.writerow(["Timestamp (IST)", "Employee ID", "Name", "Role", "Department", "Query", "Answer Summary", "Engine Used", "Blocked"])
+    for r in rows:
+        ts_str = r[0] or ""
+        try:
+            dt_utc = datetime.strptime(ts_str, "%Y-%m-%d %H:%M:%S").replace(tzinfo=timezone.utc)
+            ts_ist = dt_utc.astimezone(ist).strftime("%Y-%m-%d %I:%M:%S %p IST")
+        except Exception:
+            ts_ist = ts_str
+        writer.writerow([ts_ist, r[1], r[2], r[3], r[4], r[5], r[6], r[7], "YES" if r[8] else "NO"])
+
+    buf.seek(0)
+    now_ist = datetime.now(ist).strftime("%Y-%m-%d_%H-%M-%S_IST")
+    filename = f"DocSecure_Audit_{now_ist}.csv"
+    return StreamingResponse(
+        iter([buf.getvalue()]),
+        media_type="text/csv",
+        headers={"Content-Disposition": f"attachment; filename={filename}"},
+    )
+
+
+@app.get("/admin/analytics", tags=["Admin"])
+async def admin_analytics(x_sat_token: Optional[str] = Header(None)):
+    require_admin(x_sat_token)
+    ist = ZoneInfo("Asia/Kolkata")
+    now_ist = datetime.now(ist)
+
+    total_users = db_fetchone("SELECT COUNT(*) FROM users WHERE role='employee'")[0]
+    total_docs  = db_fetchone("SELECT COUNT(*) FROM documents_registry")[0]
+    total_q     = db_fetchone("SELECT COUNT(*) FROM query_audit")[0]
+    blocked_q   = db_fetchone("SELECT COUNT(*) FROM query_audit WHERE access_denied=1")[0]
+
+    type_rows = db_fetchall("SELECT UPPER(COALESCE(file_format, 'PDF')), COUNT(*) FROM documents_registry GROUP BY UPPER(COALESCE(file_format, 'PDF'))")
+    dept_rows = db_fetchall("SELECT department, COUNT(*) FROM query_audit GROUP BY department")
+    raw_ts    = db_fetchall("SELECT timestamp FROM query_audit WHERE timestamp IS NOT NULL")
+
+    standard_depts = [
+        "Engineering", "Executive", "Finance", "Human Resources",
+        "IT", "Legal & Compliance", "Operations", "Security & IT", "Sales & Marketing",
+    ]
+    standard_lookup = {d.lower(): d for d in standard_depts}
+
+    dept_count_map = {d: 0 for d in standard_depts}
+    other_count = 0
+    for dept_name, cnt in dept_rows:
+        raw_d = (dept_name or "").strip()
+        canonical = standard_lookup.get(raw_d.lower())
+        if canonical:
+            dept_count_map[canonical] += cnt
+        else:
+            other_count += cnt
+
+    department_queries = [
+        {"department": d, "count": dept_count_map[d]}
+        for d in standard_depts
+    ] + [{"department": "Other", "count": other_count}]
+
+    daily_counts   = Counter()
+    monthly_counts = Counter()
+
+    for (ts_str,) in raw_ts:
+        try:
+            dt_utc = datetime.strptime(ts_str[:19], "%Y-%m-%d %H:%M:%S").replace(tzinfo=timezone.utc)
+            dt_ist = dt_utc.astimezone(ist)
+            daily_counts[dt_ist.strftime("%Y-%m-%d")] += 1
+            monthly_counts[dt_ist.strftime("%Y-%m")] += 1
+        except Exception:
+            continue
+
+    # 1. Daily: Current calendar month (e.g., Dec 1 to Dec 31)
+    days_in_curr_month = calendar.monthrange(now_ist.year, now_ist.month)[1]
+    curr_month_abbr = calendar.month_abbr[now_ist.month]
+    current_month_trend = []
+    for day_num in range(1, days_in_curr_month + 1):
+        d_key = f"{now_ist.year}-{now_ist.month:02d}-{day_num:02d}"
+        current_month_trend.append({
+            "date": d_key,
+            "label": f"{curr_month_abbr} {day_num}",
+            "queries": daily_counts.get(d_key, 0),
+        })
+
+    # Keep last 366 days for Custom date range queries
+    daily_trend = []
+    for offset in range(365, -1, -1):
+        dt_d = now_ist - timedelta(days=offset)
+        d_key = dt_d.strftime("%Y-%m-%d")
+        daily_trend.append({
+            "date": d_key,
+            "label": f"{calendar.month_abbr[dt_d.month]} {dt_d.day}",
+            "queries": daily_counts.get(d_key, 0),
+        })
+
+    # 2. Weekly: Current week Sunday to Saturday
+    days_since_sunday = (now_ist.weekday() + 1) % 7
+    week_sunday = now_ist - timedelta(days=days_since_sunday)
+    day_names = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"]
+    weekly_trend = []
+    for i in range(7):
+        dt_w = week_sunday + timedelta(days=i)
+        d_key = dt_w.strftime("%Y-%m-%d")
+        weekly_trend.append({
+            "date": d_key,
+            "label": f"{day_names[i]} ({calendar.month_abbr[dt_w.month]} {dt_w.day})",
+            "queries": daily_counts.get(d_key, 0),
+        })
+
+    # 3. Monthly: Full current year Jan to Dec
+    monthly_trend = []
+    for m in range(1, 13):
+        key = f"{now_ist.year}-{m:02d}"
+        monthly_trend.append({
+            "date": key,
+            "label": calendar.month_abbr[m],
+            "queries": monthly_counts.get(key, 0),
+        })
+
+    def _dir_size_bytes(path: str) -> int:
+        if not os.path.exists(path):
+            return 0
+        if os.path.isfile(path):
+            return os.path.getsize(path)
+        total = 0
+        for root, _, files in os.walk(path):
+            for fn in files:
+                fp = os.path.join(root, fn)
+                if os.path.exists(fp):
+                    total += os.path.getsize(fp)
+        return total
+
+    used_bytes = _dir_size_bytes(DATA_DIR)
+    used_mb = round(used_bytes / (1024 * 1024), 2)
+    quota_mb = float(STORAGE_QUOTA_MB)
+    free_mb = round(max(0.0, quota_mb - used_mb), 2)
+
+    cache_q = db_fetchone("SELECT COUNT(*) FROM query_audit WHERE engine_used LIKE 'semantic-cache%'")[0]
+    cache_rate = round((cache_q / total_q) * 100) if total_q > 0 else 0
+
+    ov_row = db_fetchone(
+        "SELECT COALESCE(SUM(cache_saved_tokens), 0), COALESCE(SUM(pruned_saved_tokens), 0), COALESCE(SUM(llm_tokens), 0) "
+        "FROM query_audit WHERE access_denied=0"
+    )
+    cache_saved_total  = int(ov_row[0] or 0)
+    pruned_saved_total = int(ov_row[1] or 0)
+    llm_sent_total     = int(ov_row[2] or 0)
+    raw_context_total  = cache_saved_total + pruned_saved_total + llm_sent_total
+    saved_total        = cache_saved_total + pruned_saved_total
+    reduction_pct      = round((saved_total / raw_context_total) * 100, 1) if raw_context_total > 0 else 0.0
+
+    return {
+        "server_today_ist": now_ist.strftime("%Y-%m-%d"),
+        "month_days":       days_in_curr_month,
+        "kpis": {
+            "active_employees":  total_users,
+            "indexed_documents": total_docs,
+            "total_queries":     total_q,
+            "blocked_attempts":  blocked_q,
+            "cache_hit_rate":    cache_rate,
+        },
+        "storage": {
+            "used_mb":  used_mb,
+            "free_mb":  free_mb,
+            "quota_mb": quota_mb,
+        },
+        "overhead": {
+            "cache_tokens":  cache_saved_total,
+            "pruned_tokens": pruned_saved_total,
+            "llm_tokens":    llm_sent_total,
+            "saved_tokens":  saved_total,
+            "raw_tokens":    raw_context_total,
+            "reduction_pct": reduction_pct,
+        },
+        "doc_types":           [{"type": r[0], "count": r[1]} for r in type_rows],
+        "department_queries":  department_queries,
+        "current_month_trend": current_month_trend,
+        "daily_trend":         daily_trend,
+        "weekly_trend":        weekly_trend,
+        "monthly_trend":       monthly_trend,
+    }
+
+
+os.makedirs(STATIC_DIR, exist_ok=True)
+app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
+
+
+@app.get("/", include_in_schema=False)
+async def serve_spa():
+    return FileResponse(TEMPLATE_FILE)

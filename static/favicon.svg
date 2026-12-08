@@ -1,0 +1,74 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="115 48 415 365">
+  <defs>
+    <linearGradient id="shield" gradientUnits="userSpaceOnUse" x1="185" y1="62" x2="455" y2="372">
+      <stop offset="0" stop-color="#e6deff" />
+      <stop offset="0.22" stop-color="#a98cff" />
+      <stop offset="0.5" stop-color="#7a64ff" />
+      <stop offset="0.78" stop-color="#4b7bff" />
+      <stop offset="1" stop-color="#2fb8ff" />
+    </linearGradient>
+    <linearGradient id="ring" gradientUnits="userSpaceOnUse" x1="125" y1="0" x2="505" y2="0">
+      <stop offset="0" stop-color="#b44dff" />
+      <stop offset="0.35" stop-color="#8a5cff" />
+      <stop offset="0.7" stop-color="#3f86ff" />
+      <stop offset="1" stop-color="#22e8ff" />
+    </linearGradient>
+    <linearGradient id="letters" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#ffffff" />
+      <stop offset="1" stop-color="#d4c6ff" />
+    </linearGradient>
+    <linearGradient id="doc" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#6fe0ff" />
+      <stop offset="1" stop-color="#2f78ff" />
+    </linearGradient>
+    <linearGradient id="floorLine" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="#4a5cff" stop-opacity="0" />
+      <stop offset="0.5" stop-color="#cfd8ff" />
+      <stop offset="1" stop-color="#4a5cff" stop-opacity="0" />
+    </linearGradient>
+    <radialGradient id="floorGlow" cx="0.5" cy="0.5" r="0.5">
+      <stop offset="0" stop-color="#5a6cff" stop-opacity="0.9" />
+      <stop offset="1" stop-color="#3a2cff" stop-opacity="0" />
+    </radialGradient>
+    <filter id="glow" x="-30%" y="-30%" width="160%" height="160%">
+      <feGaussianBlur stdDeviation="5" result="b" />
+      <feMerge><feMergeNode in="b" /><feMergeNode in="SourceGraphic" /></feMerge>
+    </filter>
+    <filter id="soft"><feGaussianBlur stdDeviation="4" /></filter>
+  </defs>
+
+  
+  <ellipse cx="320" cy="400" rx="190" ry="14" fill="url(#floorGlow)" filter="url(#soft)" />
+  <rect x="150" y="398" width="340" height="3" fill="url(#floorLine)" />
+
+  
+  <g transform="rotate(-20 315 235)">
+    <path d="M125 235 A190 58 0 0 1 505 235" fill="none" stroke="url(#ring)" stroke-width="3" opacity="0.7" />
+  </g>
+
+  
+  <g filter="url(#glow)">
+    <path d="M194 124 L333 73 L352 82 L447 130 L442 213 Q418 311 322 362 Q226 311 200 213 Z" fill="#060624" stroke="url(#shield)" stroke-width="18" stroke-linejoin="round" />
+  </g>
+  <path d="M194 124 L333 73 L352 82 L447 130 L442 213 Q418 311 322 362 Q226 311 200 213 Z" fill="none" stroke="#ffffff" stroke-opacity="0.35" stroke-width="1.5" stroke-linejoin="round" transform="translate(322 220) scale(0.9) translate(-322 -220)" />
+
+  
+  <g filter="url(#glow)">
+    <path d="M368 88 H418 L444 114 V184 H368 Z" fill="url(#doc)" />
+    <path d="M418 88 V114 H444 Z" fill="#c4f1ff" />
+    <rect x="378" y="112" width="30" height="6" rx="2" fill="#effcff" />
+    <rect x="378" y="128" width="22" height="6" rx="2" fill="#effcff" />
+  </g>
+
+  
+  <g transform="translate(29 0) skewX(-8)" filter="url(#glow)">
+    <path fill="url(#letters)" fill-rule="evenodd" d="M238 158 H298 Q338 158 338 208 Q338 260 298 260 H238 V236 H262 V182 H238 Z
+             M266 184 V234 H294 Q312 234 312 209 Q312 184 294 184 Z" />
+    <path fill="none" stroke="url(#letters)" stroke-width="22" d="M428 168 H362 Q348 168 348 183 Q348 208 362 208 H396 Q412 208 412 228 Q412 247 396 247 H334" />
+  </g>
+
+  
+  <g transform="rotate(-20 315 235)" filter="url(#glow)">
+    <path d="M125 235 A190 58 0 0 0 505 235 A190 44 0 0 1 125 235 Z" fill="url(#ring)" />
+  </g>
+</svg>
